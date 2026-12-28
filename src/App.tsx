@@ -605,7 +605,6 @@ export function App() {
                 onExportZip={handleExportZip}
                 onManualSync={() => void syncEngine.syncNow()}
                 onChangeTheme={setTheme}
-                onOpenLockWipe={() => setLockWipeOpen(true)}
               />
             </div>
           </>

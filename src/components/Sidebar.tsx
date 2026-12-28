@@ -77,7 +77,6 @@ interface SidebarProps {
   onExportZip: () => void;
   onManualSync: () => void;
   onChangeTheme: (theme: ThemePreference) => void;
-  onOpenLockWipe: () => void;
 }
 
 export function Sidebar({
@@ -104,7 +103,6 @@ export function Sidebar({
   onExportZip,
   onManualSync,
   onChangeTheme,
-  onOpenLockWipe,
 }: SidebarProps) {
   const [expandedFolders, setExpandedFolders] = useState<Record<string, boolean>>({});
   const [creatingFolderParent, setCreatingFolderParent] = useState<string | null | undefined>(
@@ -1200,7 +1198,7 @@ export function Sidebar({
         </div>
       </div>
 
-      {/* Footer: Sync Status, Backup .zip, Theme, Lock & Wipe */}
+      {/* Footer: Sync Status, Backup .zip, Theme */}
       <div className="border-t border-[var(--border-subtle)] bg-[var(--surface-sidebar)] px-3 py-2.5">
         <div className="mb-2 flex items-center justify-between text-[11px]">
           <button
@@ -1290,17 +1288,6 @@ export function Sidebar({
               ) : (
                 <Moon className="h-3.5 w-3.5" />
               )}
-            </button>
-
-            <button
-              type="button"
-              onClick={onOpenLockWipe}
-              title="Lock & Wipe Local Cache (shared computer safety)"
-              aria-label="Lock and Wipe Local Cache"
-              className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium text-red-500 hover:bg-red-500/10"
-            >
-              <ShieldAlert className="h-3.5 w-3.5" />
-              <span>Wipe</span>
             </button>
           </div>
         </div>
