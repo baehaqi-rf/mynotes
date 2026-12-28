@@ -483,6 +483,18 @@ class SyncEngine {
       const folderNotes = await db.notes.where('folder_id').equals(folderId).toArray();
       for (const n of folderNotes) {
         await db.notes.update(n.id, { folder_id: null, updated_at: now });
+        const pendingNoteOutbox = await db.outbox
+          .where('entity_id')
+          .equals(n.id)
+          .filter((o) => o.entity_type === 'note' && o.payload.folder_id === folderId)
+          .toArray();
+        for (const pending of pendingNoteOutbox) {
+          if (pending.id !== undefined) {
+            await db.outbox.update(pending.id, {
+              payload: { ...pending.payload, folder_id: null },
+            });
+          }
+        }
       }
 
       const existing = await db.outbox

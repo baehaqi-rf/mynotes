@@ -229,4 +229,54 @@ describe('Worker API security & resilience', () => {
     expect(summary.deletedR2Orphans).toBe(1);
     expect(deletedR2Keys).toEqual(['note-1/removed.webp']);
   });
+
+  it('rejects multi-level circular folder reparenting in PUT /api/folders/:id with 400', async () => {
+    const app = createApp();
+    const folderRows: Record<string, { id: string; name: string; parent_id: string | null }> = {
+      'f-a': { id: 'f-a', name: 'A', parent_id: null },
+      'f-b': { id: 'f-b', name: 'B', parent_id: 'f-a' },
+      'f-c': { id: 'f-c', name: 'C', parent_id: 'f-b' },
+    };
+
+    const { env } = createMockEnv({
+      onDbPrepare(sql, args) {
+        const id = String(args[0] ?? '');
+        const row = folderRows[id];
+        if (sql.startsWith('SELECT * FROM folders WHERE id = ?')) {
+          return {
+            first: row
+              ? {
+                  ...row,
+                  sort_order: 0,
+                  sync_seq: 1,
+                  created_at: 1000,
+                  updated_at: 1000,
+                  deleted_at: null,
+                }
+              : null,
+          };
+        }
+        if (sql.startsWith('SELECT id FROM folders WHERE id = ? AND deleted_at IS NULL')) {
+          return { first: row ? { id: row.id } : null };
+        }
+        if (sql.startsWith('SELECT parent_id FROM folders WHERE id = ?')) {
+          return { first: row ? { parent_id: row.parent_id } : null };
+        }
+        return undefined;
+      },
+    });
+
+    const res = await app.request(
+      '/api/folders/f-a',
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ parent_id: 'f-c' }),
+      },
+      env,
+    );
+    expect(res.status).toBe(400);
+    const body = (await res.json()) as { error: string };
+    expect(body.error).toBe('invalid_parent');
+  });
 });

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import {
   AlertTriangle,
@@ -9,6 +9,7 @@ import {
   PanelLeft,
   Pin,
   RefreshCw,
+  RotateCcw,
   Trash2,
 } from 'lucide-react';
 import type { NoteRevisionRecord } from '@shared/types';
@@ -21,6 +22,11 @@ import { CommandPaletteModal } from '@/components/CommandPaletteModal';
 import { RevisionHistoryModal } from '@/components/RevisionHistoryModal';
 import { ConflictModal } from '@/components/ConflictModal';
 import { LockWipeModal } from '@/components/LockWipeModal';
+import {
+  buildFolderSelectOptions,
+  getDescendantFolderIds,
+  wouldCreateFolderCycle,
+} from '@/utils/folderTree';
 
 const THEME_STORAGE_KEY = 'mynotes-theme-pref';
 
@@ -45,6 +51,7 @@ export function App() {
   );
   const [filter, setFilter] = useState<SidebarFilter>({ kind: 'all' });
   const [activeNoteId, setActiveNoteId] = useState<string | null>(null);
+  const [contentLoadFailedId, setContentLoadFailedId] = useState<string | null>(null);
   const [rawMode, setRawMode] = useState(false);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [revisionsOpen, setRevisionsOpen] = useState(false);
@@ -110,14 +117,29 @@ export function App() {
     }
   }, [notes, activeNoteId]);
 
-  // Lazy-load content when opening a note whose body isn't cached yet
+  const loadActiveNoteContent = useCallback(async (noteId: string) => {
+    setContentLoadFailedId((prev) => (prev === noteId ? null : prev));
+    const loaded = await syncEngine.ensureNoteContentLoaded(noteId);
+    if (!loaded || !loaded.is_content_loaded) {
+      setContentLoadFailedId(noteId);
+    }
+  }, []);
+
+  // Lazy-load content when opening a note whose body isn't cached yet (and retry when back online)
   useEffect(() => {
     if (!activeNoteId) return;
     const target = notes.find((n) => n.id === activeNoteId);
-    if (target && !target.is_content_loaded) {
-      void syncEngine.ensureNoteContentLoaded(activeNoteId);
+    if (!target) return;
+    if (target.is_content_loaded) {
+      setContentLoadFailedId((prev) => (prev === activeNoteId ? null : prev));
+      return;
     }
-  }, [activeNoteId, notes]);
+    if (syncState.status === 'offline') {
+      setContentLoadFailedId(activeNoteId);
+      return;
+    }
+    void loadActiveNoteContent(activeNoteId);
+  }, [activeNoteId, notes, syncState.status, loadActiveNoteContent]);
 
   // Flush pending edits cleanly before switching away from a note
   const handleSelectNote = useCallback(
@@ -133,13 +155,59 @@ export function App() {
     [activeNoteId],
   );
 
+  // When selecting a folder/tag/pinned/trash filter, auto-select the most recent note in that view
+  // if the currently open note does not belong to it, so the user immediately sees the folder's contents.
+  const handleChangeFilter = useCallback(
+    (nextFilter: SidebarFilter) => {
+      setFilter(nextFilter);
+      const sortNotes = (list: LocalNote[]) =>
+        [...list].sort((a, b) =>
+          a.is_pinned !== b.is_pinned ? (a.is_pinned ? -1 : 1) : b.updated_at - a.updated_at,
+        );
+
+      let candidates: LocalNote[] = [];
+      if (nextFilter.kind === 'folder') {
+        const subtreeIds = getDescendantFolderIds(folders, nextFilter.folderId);
+        candidates = sortNotes(
+          notes.filter(
+            (n) => n.deleted_at === null && n.folder_id !== null && subtreeIds.has(n.folder_id),
+          ),
+        );
+      } else if (nextFilter.kind === 'pinned') {
+        candidates = sortNotes(notes.filter((n) => n.deleted_at === null && n.is_pinned));
+      } else if (nextFilter.kind === 'tag') {
+        candidates = sortNotes(
+          notes.filter(
+            (n) =>
+              n.deleted_at === null &&
+              n.tags.some((t) => t.toLowerCase() === nextFilter.tag.toLowerCase()),
+          ),
+        );
+      } else if (nextFilter.kind === 'trash') {
+        candidates = [...notes.filter((n) => n.deleted_at !== null)].sort(
+          (a, b) => b.updated_at - a.updated_at,
+        );
+      } else {
+        candidates = sortNotes(notes.filter((n) => n.deleted_at === null));
+      }
+
+      if (candidates.length > 0 && !candidates.some((n) => n.id === activeNoteId)) {
+        void syncEngine.flushOutbox();
+        setActiveNoteId(candidates[0].id);
+      }
+    },
+    [activeNoteId, folders, notes],
+  );
+
   const handleCreateNote = useCallback(
     async (folderId?: string | null) => {
       const now = Date.now();
       const id = crypto.randomUUID();
+      const resolvedFolderId =
+        folderId !== undefined ? folderId : filter.kind === 'folder' ? filter.folderId : null;
       const newNote: LocalNote = {
         id,
-        folder_id: folderId ?? (filter.kind === 'folder' ? filter.folderId : null),
+        folder_id: resolvedFolderId,
         title: 'Untitled',
         content_json: JSON.stringify({ type: 'doc', content: [{ type: 'paragraph' }] }),
         content_md: '',
@@ -157,6 +225,9 @@ export function App() {
         setFilter({ kind: 'all' });
       }
       setActiveNoteId(id);
+      if (typeof window !== 'undefined' && window.innerWidth < 768) {
+        setSidebarOpen(false);
+      }
     },
     [filter],
   );
@@ -236,6 +307,29 @@ export function App() {
         'update',
       );
       showToast(`Renamed folder to "${trimmed}"`);
+    },
+    [showToast],
+  );
+
+  const handleMoveFolder = useCallback(
+    async (folderId: string, targetParentId: string | null) => {
+      const current = await db.folders.get(folderId);
+      if (!current || current.parent_id === targetParentId) return;
+      const allFolders = await db.folders.toArray();
+      if (wouldCreateFolderCycle(allFolders, folderId, targetParentId)) {
+        showToast('Cannot move a folder inside itself');
+        return;
+      }
+      await syncEngine.saveFolderLocal(
+        { ...current, parent_id: targetParentId, updated_at: Date.now() },
+        'update',
+      );
+      if (targetParentId) {
+        const parent = allFolders.find((f) => f.id === targetParentId);
+        showToast(`Moved folder "${current.name}" into "${parent?.name ?? 'folder'}"`);
+      } else {
+        showToast(`Moved folder "${current.name}" to root`);
+      }
     },
     [showToast],
   );
@@ -413,7 +507,7 @@ export function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [handleCreateNote]);
 
-  const activeFolders = folders.filter((f) => f.deleted_at === null);
+  const folderSelectOptions = useMemo(() => buildFolderSelectOptions(folders), [folders]);
 
   return (
     <div className="flex h-full flex-col overflow-hidden bg-[var(--surface-base)] text-[var(--text-primary)]">
@@ -455,11 +549,12 @@ export function App() {
                 filter={filter}
                 syncState={syncState}
                 theme={theme}
-                onChangeFilter={setFilter}
+                onChangeFilter={handleChangeFilter}
                 onSelectNote={handleSelectNote}
                 onCreateNote={handleCreateNote}
                 onCreateFolder={handleCreateFolder}
                 onRenameFolder={handleRenameFolder}
+                onMoveFolder={handleMoveFolder}
                 onDeleteFolder={handleDeleteFolder}
                 onRenameNote={handleRenameNote}
                 onMoveNoteToFolder={handleMoveNoteToFolder}
@@ -504,12 +599,12 @@ export function App() {
                         e.target.value ? e.target.value : null,
                       )
                     }
-                    className="max-w-44 truncate rounded-md bg-transparent py-1 pr-2 text-xs font-medium text-[var(--text-secondary)] outline-none hover:bg-[var(--surface-hover)]"
+                    className="max-w-52 truncate rounded-md bg-transparent py-1 pr-2 text-xs font-medium text-[var(--text-secondary)] outline-none hover:bg-[var(--surface-hover)]"
                   >
                     <option value="">No Folder</option>
-                    {activeFolders.map((f) => (
-                      <option key={f.id} value={f.id}>
-                        {f.name}
+                    {folderSelectOptions.map((opt) => (
+                      <option key={opt.id} value={opt.id}>
+                        {opt.label}
                       </option>
                     ))}
                   </select>
@@ -566,11 +661,44 @@ export function App() {
             )}
           </header>
 
+          {activeNote && activeNote.deleted_at !== null && (
+            <div
+              role="status"
+              className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-500/30 bg-amber-500/12 px-4 py-2 text-xs text-amber-800 dark:text-amber-200"
+            >
+              <span className="flex items-center gap-2 font-medium">
+                <Trash2 className="h-3.5 w-3.5 shrink-0 text-amber-500" />
+                Catatan ini berada di Trash (dihapus permanen otomatis setelah 90 hari).
+              </span>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => void handleRestoreNote(activeNote.id)}
+                  className="inline-flex items-center gap-1 rounded-md bg-[var(--accent)] px-2.5 py-1 text-xs font-semibold text-white hover:opacity-90"
+                >
+                  <RotateCcw className="h-3 w-3" />
+                  Restore
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleDeleteNote(activeNote.id, true)}
+                  className="inline-flex items-center gap-1 rounded-md border border-red-500/40 bg-red-500/10 px-2.5 py-1 text-xs font-semibold text-red-600 hover:bg-red-500/20 dark:text-red-400"
+                >
+                  <Trash2 className="h-3 w-3" />
+                  Delete Permanently
+                </button>
+              </div>
+            </div>
+          )}
+
           {activeNote ? (
             <div className="min-h-0 flex-1">
               <NoteEditor
                 note={activeNote}
                 rawMode={rawMode}
+                contentLoadFailed={contentLoadFailedId === activeNote.id}
+                isOffline={syncState.status === 'offline'}
+                onRetryLoadContent={() => void loadActiveNoteContent(activeNote.id)}
                 onToggleRawMode={() => setRawMode((prev) => !prev)}
                 onChangeNote={(noteId, patch) => void handleNoteChange(noteId, patch)}
                 onToast={showToast}

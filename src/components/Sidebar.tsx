@@ -27,8 +27,14 @@ import {
 } from 'lucide-react';
 import type { LocalFolder, LocalNote } from '@/db/dexie';
 import type { SyncStateSnapshot } from '@/sync/syncEngine';
+import {
+  countNotesInFolderSubtree,
+  getDescendantFolderIds,
+  wouldCreateFolderCycle,
+} from '@/utils/folderTree';
 
 export const NOTE_DRAG_MIME = 'application/x-mynotes-note-id';
+export const FOLDER_DRAG_MIME = 'application/x-mynotes-folder-id';
 
 export type SidebarFilter =
   | { kind: 'all' }
@@ -41,6 +47,7 @@ export type ThemePreference = 'system' | 'light' | 'dark';
 
 type DropTarget =
   | { kind: 'folder'; folderId: string }
+  | { kind: 'folders_root' }
   | { kind: 'root' }
   | { kind: 'pinned' }
   | { kind: 'trash' }
@@ -58,6 +65,7 @@ interface SidebarProps {
   onCreateNote: (folderId?: string | null) => void;
   onCreateFolder: (name: string, parentId: string | null) => void;
   onRenameFolder: (folderId: string, name: string) => void;
+  onMoveFolder: (folderId: string, parentId: string | null) => void;
   onDeleteFolder: (folderId: string) => void;
   onRenameNote: (noteId: string, title: string) => void;
   onMoveNoteToFolder: (noteId: string, folderId: string | null) => void;
@@ -84,6 +92,7 @@ export function Sidebar({
   onCreateNote,
   onCreateFolder,
   onRenameFolder,
+  onMoveFolder,
   onDeleteFolder,
   onRenameNote,
   onMoveNoteToFolder,
@@ -102,6 +111,7 @@ export function Sidebar({
     undefined,
   );
   const [newFolderName, setNewFolderName] = useState('');
+  const cancelCreateFolderRef = useRef(false);
 
   // Inline rename state for notes and folders
   const [renamingNoteId, setRenamingNoteId] = useState<string | null>(null);
@@ -112,9 +122,10 @@ export function Sidebar({
   const [renamingFolderValue, setRenamingFolderValue] = useState('');
   const cancelFolderRenameRef = useRef(false);
 
-  // Drag-and-drop state (external .md import vs internal note-to-folder move)
+  // Drag-and-drop state (external .md import vs internal note/folder move)
   const [isExternalFileDragOver, setIsExternalFileDragOver] = useState(false);
   const [draggingNoteId, setDraggingNoteId] = useState<string | null>(null);
+  const [draggingFolderId, setDraggingFolderId] = useState<string | null>(null);
   const [dragOverTarget, setDragOverTarget] = useState<DropTarget>(null);
   const expandHoverTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -132,6 +143,11 @@ export function Sidebar({
         .filter((f) => f.deleted_at === null)
         .sort((a, b) => a.sort_order - b.sort_order || a.name.localeCompare(b.name)),
     [folders],
+  );
+
+  const activeFolderIds = useMemo(
+    () => new Set(activeFolders.map((f) => f.id)),
+    [activeFolders],
   );
 
   const folderNameById = useMemo(() => {
@@ -170,9 +186,11 @@ export function Sidebar({
       case 'pinned':
         list = activeNotes.filter((n) => n.is_pinned);
         break;
-      case 'folder':
-        list = activeNotes.filter((n) => n.folder_id === filter.folderId);
+      case 'folder': {
+        const subtreeIds = getDescendantFolderIds(activeFolders, filter.folderId);
+        list = activeNotes.filter((n) => n.folder_id !== null && subtreeIds.has(n.folder_id));
         break;
+      }
       case 'tag':
         list = activeNotes.filter((n) =>
           n.tags.some((t) => t.toLowerCase() === filter.tag.toLowerCase()),
@@ -187,7 +205,7 @@ export function Sidebar({
       if (a.is_pinned !== b.is_pinned) return a.is_pinned ? -1 : 1;
       return b.updated_at - a.updated_at;
     });
-  }, [activeNotes, filter, trashedNotes]);
+  }, [activeFolders, activeNotes, filter, trashedNotes]);
 
   const draggedNote = useMemo(
     () => (draggingNoteId ? activeNotes.find((n) => n.id === draggingNoteId) ?? null : null),
@@ -199,8 +217,14 @@ export function Sidebar({
     return Array.from(e.dataTransfer.types).includes(NOTE_DRAG_MIME);
   };
 
+  const isInternalFolderDrag = (e: React.DragEvent): boolean => {
+    if (draggingFolderId) return true;
+    return Array.from(e.dataTransfer.types).includes(FOLDER_DRAG_MIME);
+  };
+
   const clearDragState = () => {
     setDraggingNoteId(null);
+    setDraggingFolderId(null);
     setDragOverTarget(null);
     setIsExternalFileDragOver(false);
     if (expandHoverTimerRef.current) {
@@ -213,19 +237,33 @@ export function Sidebar({
     return draggingNoteId || e.dataTransfer.getData(NOTE_DRAG_MIME) || null;
   };
 
-  const handleFolderCreateSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    const trimmed = newFolderName.trim();
-    if (!trimmed) {
+  const resolveDraggedFolderId = (e: React.DragEvent): string | null => {
+    return draggingFolderId || e.dataTransfer.getData(FOLDER_DRAG_MIME) || null;
+  };
+
+  const commitFolderCreate = () => {
+    if (cancelCreateFolderRef.current) {
+      cancelCreateFolderRef.current = false;
       setCreatingFolderParent(undefined);
+      setNewFolderName('');
       return;
     }
-    onCreateFolder(trimmed, creatingFolderParent ?? null);
-    if (creatingFolderParent) {
-      setExpandedFolders((prev) => ({ ...prev, [creatingFolderParent]: true }));
-    }
+    const parentId = creatingFolderParent;
+    const trimmed = newFolderName.trim();
     setNewFolderName('');
     setCreatingFolderParent(undefined);
+    if (!trimmed || parentId === undefined) {
+      return;
+    }
+    onCreateFolder(trimmed, parentId);
+    if (parentId) {
+      setExpandedFolders((prev) => ({ ...prev, [parentId]: true }));
+    }
+  };
+
+  const handleFolderCreateSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    commitFolderCreate();
   };
 
   const startRenameNote = (note: LocalNote) => {
@@ -266,14 +304,27 @@ export function Sidebar({
     setRenamingFolderId(null);
   };
 
-  const handleFolderDragOver = (e: React.DragEvent, folderId: string, isExpanded: boolean, hasSubFolders: boolean) => {
-    const internal = isInternalNoteDrag(e);
-    const hasFiles = !internal && Array.from(e.dataTransfer.types).includes('Files');
-    if (!internal && !hasFiles) return;
+  const handleFolderDragOver = (
+    e: React.DragEvent,
+    folderId: string,
+    isExpanded: boolean,
+    hasExpandableChildren: boolean,
+  ) => {
+    const internalNote = isInternalNoteDrag(e);
+    const internalFolder = !internalNote && isInternalFolderDrag(e);
+    const hasFiles = !internalNote && !internalFolder && Array.from(e.dataTransfer.types).includes('Files');
+    if (!internalNote && !internalFolder && !hasFiles) return;
+
+    if (internalFolder) {
+      const sourceFolderId = draggingFolderId;
+      if (sourceFolderId && wouldCreateFolderCycle(activeFolders, sourceFolderId, folderId)) {
+        return;
+      }
+    }
 
     e.preventDefault();
     e.stopPropagation();
-    e.dataTransfer.dropEffect = internal ? 'move' : 'copy';
+    e.dataTransfer.dropEffect = internalNote || internalFolder ? 'move' : 'copy';
 
     if (dragOverTarget?.kind !== 'folder' || dragOverTarget.folderId !== folderId) {
       setDragOverTarget({ kind: 'folder', folderId });
@@ -281,7 +332,7 @@ export function Sidebar({
         clearTimeout(expandHoverTimerRef.current);
         expandHoverTimerRef.current = null;
       }
-      if (!isExpanded && hasSubFolders) {
+      if (!isExpanded && hasExpandableChildren) {
         expandHoverTimerRef.current = setTimeout(() => {
           setExpandedFolders((prev) => ({ ...prev, [folderId]: true }));
         }, 450);
@@ -301,33 +352,76 @@ export function Sidebar({
       return;
     }
 
+    const draggedFolder = resolveDraggedFolderId(e);
+    if (draggedFolder) {
+      if (!wouldCreateFolderCycle(activeFolders, draggedFolder, folderId)) {
+        onMoveFolder(draggedFolder, folderId);
+        setExpandedFolders((prev) => ({ ...prev, [folderId]: true }));
+      }
+      clearDragState();
+      return;
+    }
+
     const mdFiles = Array.from(e.dataTransfer.files).filter((f) => {
       const lower = f.name.toLowerCase();
       return lower.endsWith('.md') || lower.endsWith('.markdown');
     });
     if (mdFiles.length > 0) {
       onImportMarkdownFiles(mdFiles, folderId);
+      setExpandedFolders((prev) => ({ ...prev, [folderId]: true }));
     }
     clearDragState();
   };
 
-  const renderFolderTree = (parentId: string | null, depth = 0) => {
-    const children = activeFolders.filter((f) => f.parent_id === parentId);
+  const renderFolderTree = (parentId: string | null, depth = 0, visited = new Set<string>()) => {
+    const children = activeFolders.filter((f) => {
+      // Treat folders whose parent was deleted/missing as root so they never disappear
+      const effectiveParent =
+        f.parent_id && activeFolderIds.has(f.parent_id) ? f.parent_id : null;
+      return effectiveParent === parentId && !visited.has(f.id);
+    });
     if (children.length === 0) return null;
 
     return children.map((folder) => {
-      const subFolders = activeFolders.filter((f) => f.parent_id === folder.id);
+      const nextVisited = new Set(visited);
+      nextVisited.add(folder.id);
+
+      const subFolders = activeFolders.filter(
+        (f) => f.parent_id === folder.id && !nextVisited.has(f.id),
+      );
+      const directNotes = activeNotes
+        .filter((n) => n.folder_id === folder.id)
+        .sort((a, b) =>
+          a.is_pinned !== b.is_pinned ? (a.is_pinned ? -1 : 1) : b.updated_at - a.updated_at,
+        );
+      const totalNoteCount = countNotesInFolderSubtree(activeFolders, activeNotes, folder.id);
+      const hasExpandableChildren = subFolders.length > 0 || directNotes.length > 0;
       const isExpanded = expandedFolders[folder.id] ?? true;
       const isSelected = filter.kind === 'folder' && filter.folderId === folder.id;
       const isDropHover = dragOverTarget?.kind === 'folder' && dragOverTarget.folderId === folder.id;
       const isRenaming = renamingFolderId === folder.id;
-      const noteCount = activeNotes.filter((n) => n.folder_id === folder.id).length;
+      const isFolderBeingDragged = draggingFolderId === folder.id;
 
       return (
         <div key={folder.id}>
           <div
+            draggable={!isRenaming}
+            onDragStart={(e) => {
+              if (isRenaming) {
+                e.preventDefault();
+                return;
+              }
+              e.stopPropagation();
+              e.dataTransfer.setData(FOLDER_DRAG_MIME, folder.id);
+              e.dataTransfer.setData('text/plain', folder.name);
+              e.dataTransfer.effectAllowed = 'move';
+              setDraggingFolderId(folder.id);
+            }}
+            onDragEnd={clearDragState}
             style={{ paddingLeft: `${8 + depth * 14}px` }}
-            onDragOver={(e) => handleFolderDragOver(e, folder.id, isExpanded, subFolders.length > 0)}
+            onDragOver={(e) =>
+              handleFolderDragOver(e, folder.id, isExpanded, hasExpandableChildren)
+            }
             onDragLeave={(e) => {
               if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
                 setDragOverTarget((prev) =>
@@ -336,22 +430,26 @@ export function Sidebar({
               }
             }}
             onDrop={(e) => handleFolderDrop(e, folder.id)}
-            className={`group flex items-center gap-1 rounded-lg py-1.5 pr-1.5 text-xs transition-all ${
-              isDropHover
-                ? 'bg-[var(--accent)]/15 font-semibold text-[var(--text-primary)] ring-2 ring-[var(--accent)]'
-                : isSelected
-                  ? 'bg-[var(--surface-active)] font-medium text-[var(--text-primary)]'
-                  : 'text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]'
+            className={`group relative flex items-center gap-1 rounded-lg py-1.5 pr-2 text-xs transition-all ${
+              isFolderBeingDragged
+                ? 'opacity-45 ring-1 ring-dashed ring-[var(--accent)]'
+                : isDropHover
+                  ? 'bg-[var(--accent)]/15 font-semibold text-[var(--text-primary)] ring-2 ring-[var(--accent)]'
+                  : isSelected
+                    ? 'bg-[var(--surface-active)] font-medium text-[var(--text-primary)]'
+                    : 'text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]'
             }`}
           >
             <button
               type="button"
-              onClick={() =>
-                setExpandedFolders((prev) => ({ ...prev, [folder.id]: !isExpanded }))
-              }
-              aria-label={isExpanded ? 'Collapse folder' : 'Expand folder'}
-              className={`rounded p-0.5 text-[var(--text-muted)] ${
-                subFolders.length === 0 ? 'invisible' : 'hover:text-[var(--text-primary)]'
+              onClick={(e) => {
+                e.stopPropagation();
+                setExpandedFolders((prev) => ({ ...prev, [folder.id]: !isExpanded }));
+              }}
+              aria-label={isExpanded ? `Collapse folder ${folder.name}` : `Expand folder ${folder.name}`}
+              aria-expanded={hasExpandableChildren ? isExpanded : undefined}
+              className={`shrink-0 rounded p-0.5 text-[var(--text-muted)] ${
+                !hasExpandableChildren ? 'invisible' : 'hover:text-[var(--text-primary)]'
               }`}
             >
               {isExpanded ? (
@@ -391,28 +489,35 @@ export function Sidebar({
             ) : (
               <button
                 type="button"
-                onClick={() => onChangeFilter({ kind: 'folder', folderId: folder.id })}
+                onClick={() => {
+                  if (isSelected) {
+                    setExpandedFolders((prev) => ({ ...prev, [folder.id]: !isExpanded }));
+                  } else {
+                    setExpandedFolders((prev) => ({ ...prev, [folder.id]: true }));
+                    onChangeFilter({ kind: 'folder', folderId: folder.id });
+                  }
+                }}
                 onDoubleClick={(e) => {
                   e.stopPropagation();
                   startRenameFolder(folder);
                 }}
-                title={`${folder.name} (double-click to rename, drop notes here)`}
+                title={`${folder.name} (click to open, double-click to rename, drop notes here)`}
                 className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
               >
-                {isSelected || isDropHover ? (
+                {isSelected || isDropHover || (isExpanded && hasExpandableChildren) ? (
                   <FolderOpen className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
                 ) : (
                   <Folder className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
                 )}
                 <span className="truncate">{folder.name}</span>
                 {isDropHover ? (
-                  <span className="ml-auto rounded bg-[var(--accent)] px-1.5 py-0.5 text-[10px] font-semibold text-white">
+                  <span className="ml-auto shrink-0 rounded bg-[var(--accent)] px-1.5 py-0.5 text-[10px] font-semibold text-white">
                     Drop
                   </span>
                 ) : (
-                  noteCount > 0 && (
-                    <span className="ml-auto font-mono text-[10px] text-[var(--text-muted)]">
-                      {noteCount}
+                  totalNoteCount > 0 && (
+                    <span className="ml-auto shrink-0 font-mono text-[10px] text-[var(--text-muted)]">
+                      {totalNoteCount}
                     </span>
                   )
                 )}
@@ -420,7 +525,20 @@ export function Sidebar({
             )}
 
             {!isRenaming && (
-              <div className="mynotes-reveal-actions flex items-center gap-0.5">
+              <div className="mynotes-reveal-actions absolute top-1/2 right-1 flex -translate-y-1/2 items-center gap-0.5 rounded-md bg-[var(--surface-sidebar)]/92 px-0.5 py-0.5 backdrop-blur-xs">
+                <button
+                  type="button"
+                  title="New note in folder"
+                  aria-label={`New note in ${folder.name}`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setExpandedFolders((prev) => ({ ...prev, [folder.id]: true }));
+                    onCreateNote(folder.id);
+                  }}
+                  className="rounded p-0.5 text-[var(--text-muted)] hover:bg-[var(--surface-base)] hover:text-[var(--accent)]"
+                >
+                  <FilePlus2 className="h-3 w-3" />
+                </button>
                 <button
                   type="button"
                   title="Rename folder"
@@ -439,6 +557,8 @@ export function Sidebar({
                   aria-label={`Create subfolder inside ${folder.name}`}
                   onClick={(e) => {
                     e.stopPropagation();
+                    cancelCreateFolderRef.current = false;
+                    setExpandedFolders((prev) => ({ ...prev, [folder.id]: true }));
                     setCreatingFolderParent(folder.id);
                     setNewFolderName('');
                   }}
@@ -471,12 +591,16 @@ export function Sidebar({
               <input
                 type="text"
                 autoFocus
+                aria-label="Subfolder name"
                 value={newFolderName}
                 onChange={(e) => setNewFolderName(e.target.value)}
-                onBlur={() => setCreatingFolderParent(undefined)}
+                onBlur={commitFolderCreate}
                 onKeyDown={(e) => {
                   if (e.key === 'Escape') {
+                    e.preventDefault();
+                    cancelCreateFolderRef.current = true;
                     setCreatingFolderParent(undefined);
+                    setNewFolderName('');
                   }
                 }}
                 placeholder="Subfolder name…"
@@ -485,14 +609,66 @@ export function Sidebar({
             </form>
           )}
 
-          {isExpanded && renderFolderTree(folder.id, depth + 1)}
+          {isExpanded && (
+            <>
+              {renderFolderTree(folder.id, depth + 1, nextVisited)}
+              {directNotes.map((note) => {
+                const isNoteSelected = note.id === activeNoteId;
+                const isNoteDragged = draggingNoteId === note.id;
+                return (
+                  <div
+                    key={note.id}
+                    draggable
+                    onDragStart={(e) => {
+                      e.stopPropagation();
+                      e.dataTransfer.setData(NOTE_DRAG_MIME, note.id);
+                      e.dataTransfer.setData('text/plain', note.title || 'Untitled');
+                      e.dataTransfer.effectAllowed = 'move';
+                      setDraggingNoteId(note.id);
+                    }}
+                    onDragEnd={clearDragState}
+                    style={{ paddingLeft: `${24 + depth * 14}px` }}
+                    className={`group relative flex items-center gap-1.5 rounded-lg py-1 pr-2 text-xs transition-colors ${
+                      isNoteDragged
+                        ? 'opacity-45 ring-1 ring-dashed ring-[var(--accent)]'
+                        : isNoteSelected
+                          ? 'bg-[var(--surface-active)] font-medium text-[var(--text-primary)]'
+                          : 'text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => onSelectNote(note.id)}
+                      onDoubleClick={(e) => {
+                        e.stopPropagation();
+                        onChangeFilter({ kind: 'folder', folderId: folder.id });
+                        startRenameNote(note);
+                      }}
+                      title={`${note.title || 'Untitled'} (click to open, drag to move)`}
+                      className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+                    >
+                      <FileText
+                        className={`h-3 w-3 shrink-0 ${
+                          isNoteSelected ? 'text-[var(--accent)]' : 'text-[var(--text-muted)]'
+                        }`}
+                      />
+                      {note.is_pinned && (
+                        <Pin className="h-2.5 w-2.5 shrink-0 text-[var(--accent)]" />
+                      )}
+                      <span className="truncate">{note.title || 'Untitled'}</span>
+                    </button>
+                  </div>
+                );
+              })}
+            </>
+          )}
         </div>
       );
     });
   };
 
   const handleAsideDragOver = (e: React.DragEvent) => {
-    if (isInternalNoteDrag(e)) {
+    if (isInternalNoteDrag(e) || isInternalFolderDrag(e)) {
       return;
     }
     if (Array.from(e.dataTransfer.types).includes('Files')) {
@@ -508,7 +684,7 @@ export function Sidebar({
   };
 
   const handleAsideDrop = (e: React.DragEvent) => {
-    if (isInternalNoteDrag(e)) {
+    if (isInternalNoteDrag(e) || isInternalFolderDrag(e)) {
       clearDragState();
       return;
     }
@@ -684,13 +860,43 @@ export function Sidebar({
 
           {/* Folders Section */}
           <div className="mt-3">
-            <div className="mb-1 flex items-center justify-between px-2">
+            <div
+              onDragOver={(e) => {
+                if (!isInternalFolderDrag(e)) return;
+                e.preventDefault();
+                e.dataTransfer.dropEffect = 'move';
+                setDragOverTarget({ kind: 'folders_root' });
+              }}
+              onDragLeave={() =>
+                setDragOverTarget((prev) => (prev?.kind === 'folders_root' ? null : prev))
+              }
+              onDrop={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                const draggedFolder = resolveDraggedFolderId(e);
+                if (draggedFolder) {
+                  onMoveFolder(draggedFolder, null);
+                }
+                clearDragState();
+              }}
+              className={`mb-1 flex items-center justify-between rounded-md px-2 py-0.5 transition-colors ${
+                dragOverTarget?.kind === 'folders_root'
+                  ? 'bg-[var(--accent)]/15 ring-2 ring-[var(--accent)]'
+                  : ''
+              }`}
+            >
               <span className="text-[10px] font-semibold tracking-wider text-[var(--text-muted)] uppercase">
                 Folders
+                {dragOverTarget?.kind === 'folders_root' && (
+                  <span className="ml-1.5 rounded bg-[var(--accent)] px-1 py-0.2 text-[9px] font-semibold text-white">
+                    Root
+                  </span>
+                )}
               </span>
               <button
                 type="button"
                 onClick={() => {
+                  cancelCreateFolderRef.current = false;
                   setCreatingFolderParent(null);
                   setNewFolderName('');
                 }}
@@ -707,12 +913,16 @@ export function Sidebar({
                 <input
                   type="text"
                   autoFocus
+                  aria-label="Folder name"
                   value={newFolderName}
                   onChange={(e) => setNewFolderName(e.target.value)}
-                  onBlur={() => setCreatingFolderParent(undefined)}
+                  onBlur={commitFolderCreate}
                   onKeyDown={(e) => {
                     if (e.key === 'Escape') {
+                      e.preventDefault();
+                      cancelCreateFolderRef.current = true;
                       setCreatingFolderParent(undefined);
+                      setNewFolderName('');
                     }
                   }}
                   placeholder="Folder name…"
@@ -767,7 +977,7 @@ export function Sidebar({
         {/* Filtered Notes List */}
         <div className="flex min-h-0 flex-1 flex-col border-t border-[var(--border-subtle)]">
           <div className="flex items-center justify-between px-3.5 py-2 text-[10px] font-semibold tracking-wider text-[var(--text-muted)] uppercase">
-            <span>
+            <span className="truncate">
               {filter.kind === 'trash'
                 ? 'Trash (90d GC)'
                 : filter.kind === 'pinned'
@@ -784,9 +994,27 @@ export function Sidebar({
           <div className="flex-1 overflow-y-auto px-2 pb-3">
             {filteredNotes.length === 0 ? (
               <div className="px-3 py-6 text-center text-xs text-[var(--text-muted)]">
-                No notes here yet.
-                <br />
-                Click <strong>New</strong> or drop a <code>.md</code> file.
+                <p>
+                  {filter.kind === 'trash'
+                    ? 'Trash is empty.'
+                    : filter.kind === 'pinned'
+                      ? 'No pinned notes yet.'
+                      : 'No notes here yet.'}
+                </p>
+                {filter.kind !== 'trash' && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onCreateNote(filter.kind === 'folder' ? filter.folderId : null)
+                    }
+                    className="mt-2.5 inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-base)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--surface-hover)]"
+                  >
+                    <FilePlus2 className="h-3.5 w-3.5 text-[var(--accent)]" />
+                    <span>
+                      {filter.kind === 'folder' ? 'New note in folder' : 'Create a note'}
+                    </span>
+                  </button>
+                )}
               </div>
             ) : (
               <div className="space-y-1">
@@ -796,7 +1024,8 @@ export function Sidebar({
                   const isRenaming = renamingNoteId === note.id;
                   const isBeingDragged = draggingNoteId === note.id;
                   const noteFolderName =
-                    note.folder_id && filter.kind !== 'folder'
+                    note.folder_id &&
+                    (filter.kind !== 'folder' || note.folder_id !== filter.folderId)
                       ? folderNameById.get(note.folder_id)
                       : null;
 

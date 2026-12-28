@@ -69,7 +69,13 @@ function createShikiProseMirrorPlugin() {
           }
         });
 
-        if (tasks.length === 0) return;
+        if (tasks.length === 0) {
+          const current = shikiPluginKey.getState(editorView.state);
+          if (current && current !== DecorationSet.empty) {
+            editorView.dispatch(editorView.state.tr.setMeta(shikiPluginKey, DecorationSet.empty));
+          }
+          return;
+        }
 
         const allDecorations: Decoration[] = [];
         for (const task of tasks) {

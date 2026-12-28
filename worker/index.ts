@@ -76,6 +76,26 @@ async function resolveValidFolderId(
   return row ? row.id : null;
 }
 
+async function isDescendantFolder(
+  db: D1Database,
+  ancestorId: string,
+  candidateParentId: string | null,
+): Promise<boolean> {
+  let cursor = candidateParentId;
+  const seen = new Set<string>();
+  while (cursor) {
+    if (cursor === ancestorId) return true;
+    if (seen.has(cursor)) return false;
+    seen.add(cursor);
+    const row = await db
+      .prepare('SELECT parent_id FROM folders WHERE id = ?')
+      .bind(cursor)
+      .first<{ parent_id: string | null }>();
+    cursor = row?.parent_id ?? null;
+  }
+  return false;
+}
+
 function parseTags(raw: string | null | undefined): string[] {
   if (!raw) return [];
   try {
@@ -183,7 +203,7 @@ export function createApp() {
     });
   });
 
-  // 1. GET /api/workspace — Initial Hydration (metadata only, no content_json/content_md)
+  // 1. GET /api/workspace — Initial Hydration (metadata only, includes Trash notes so they stay recoverable across devices)
   app.get('/api/workspace', async (c) => {
     const [foldersRes, notesRes, seqRes] = await c.env.DB.batch([
       c.env.DB.prepare(
@@ -195,8 +215,7 @@ export function createApp() {
       c.env.DB.prepare(
         `SELECT id, folder_id, title, tags, is_pinned, version, sync_seq, created_at, updated_at, deleted_at
          FROM notes
-         WHERE deleted_at IS NULL
-         ORDER BY is_pinned DESC, updated_at DESC`,
+         ORDER BY (deleted_at IS NOT NULL) ASC, is_pinned DESC, updated_at DESC`,
       ),
       c.env.DB.prepare('SELECT current_seq FROM sync_counter WHERE id = 1'),
     ]);
@@ -273,7 +292,7 @@ export function createApp() {
 
     const id = body.id?.trim() || crypto.randomUUID();
     const name = (body.name ?? 'New Folder').trim().slice(0, 120) || 'New Folder';
-    const parentId = body.parent_id ?? null;
+    const parentId = await resolveValidFolderId(c.env.DB, body.parent_id);
     const sortOrder = typeof body.sort_order === 'number' ? body.sort_order : 0;
     const now = Date.now();
 
@@ -314,9 +333,20 @@ export function createApp() {
     }
 
     const name = body.name !== undefined ? body.name.trim().slice(0, 120) || existing.name : existing.name;
-    const parentId = body.parent_id !== undefined ? body.parent_id : existing.parent_id;
-    // Prevent self-parenting cycle
-    const safeParentId = parentId === id ? existing.parent_id : parentId;
+    let safeParentId = existing.parent_id;
+    if (body.parent_id !== undefined) {
+      const candidate = await resolveValidFolderId(c.env.DB, body.parent_id);
+      if (candidate && (await isDescendantFolder(c.env.DB, id, candidate))) {
+        return c.json(
+          {
+            error: 'invalid_parent',
+            message: 'Cannot move a folder into itself or one of its descendants',
+          },
+          400,
+        );
+      }
+      safeParentId = candidate;
+    }
     const sortOrder = body.sort_order !== undefined ? body.sort_order : existing.sort_order;
     const deletedAt = body.restore ? null : existing.deleted_at;
     const now = Date.now();

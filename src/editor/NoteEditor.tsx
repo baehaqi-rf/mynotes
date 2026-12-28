@@ -52,6 +52,9 @@ import { uploadOrQueueImage } from '@/sync/imageUpload';
 interface NoteEditorProps {
   note: LocalNote;
   rawMode: boolean;
+  contentLoadFailed?: boolean;
+  isOffline?: boolean;
+  onRetryLoadContent?: () => void;
   onToggleRawMode: () => void;
   onChangeNote: (
     noteId: string,
@@ -105,6 +108,9 @@ function extractCurrentTableMatrix(editor: ReturnType<typeof useEditor>): {
 export function NoteEditor({
   note,
   rawMode,
+  contentLoadFailed = false,
+  isOffline = false,
+  onRetryLoadContent,
   onToggleRawMode,
   onChangeNote,
   onToast,
@@ -127,6 +133,8 @@ export function NoteEditor({
   const lastLoadedContentFlagRef = useRef<boolean>(false);
   const lastEmittedJsonRef = useRef<string>(note.content_json);
   const lastEmittedTitleRef = useRef<string>(note.title);
+  const rawDirtyRef = useRef(false);
+  const rawSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -144,6 +152,14 @@ export function NoteEditor({
   useEffect(() => {
     onMarkdownFileDropRef.current = onMarkdownFileDrop;
   }, [onMarkdownFileDrop]);
+
+  useEffect(() => {
+    return () => {
+      if (rawSyncTimerRef.current) {
+        clearTimeout(rawSyncTimerRef.current);
+      }
+    };
+  }, []);
 
   const checkWideContent = useCallback((doc: JSONContent) => {
     let wide = false;
@@ -245,14 +261,24 @@ export function NoteEditor({
       note.is_content_loaded;
 
     if (isNoteSwitch || justFinishedLoading) {
+      if (rawSyncTimerRef.current) {
+        clearTimeout(rawSyncTimerRef.current);
+        rawSyncTimerRef.current = null;
+      }
+      rawDirtyRef.current = false;
+      setTitle(note.title);
+      setRawMarkdown(note.content_md);
+
+      // Do NOT mark refs as loaded until Tiptap editor instance exists so setContent is never skipped on mount
+      if (!editor) return;
+
       lastLoadedNoteIdRef.current = note.id;
       lastLoadedContentFlagRef.current = note.is_content_loaded;
       lastEmittedTitleRef.current = note.title;
       lastEmittedJsonRef.current = note.content_json;
-      setTitle(note.title);
-      setRawMarkdown(note.content_md);
 
-      if (!editor) return;
+      if (!note.is_content_loaded) return;
+
       isApplyingExternalRef.current = true;
       const parsedJson = parseSafeJson(note.content_json);
       if (parsedJson) {
@@ -284,6 +310,7 @@ export function NoteEditor({
       if (note.content_json !== currentEditorJson) {
         lastEmittedJsonRef.current = note.content_json;
         setRawMarkdown(note.content_md);
+        rawDirtyRef.current = false;
         isApplyingExternalRef.current = true;
         const parsedJson = parseSafeJson(note.content_json);
         if (parsedJson) {
@@ -301,10 +328,15 @@ export function NoteEditor({
     }
   }, [note.id, note.version, note.is_content_loaded, note.title, note.content_json, note.content_md, editor, checkWideContent]);
 
-  // Apply edits made in Raw Markdown mode back into Tiptap when switching back to Visual mode
+  // Apply edits made in Raw Markdown mode back into Tiptap only when actually modified
   const prevRawModeRef = useRef(rawMode);
   useEffect(() => {
-    if (prevRawModeRef.current && !rawMode && editor) {
+    if (prevRawModeRef.current && !rawMode && editor && rawDirtyRef.current) {
+      if (rawSyncTimerRef.current) {
+        clearTimeout(rawSyncTimerRef.current);
+        rawSyncTimerRef.current = null;
+      }
+      rawDirtyRef.current = false;
       isApplyingExternalRef.current = true;
       const html = parseMarkdownToTiptapHtml(rawMarkdown);
       editor.commands.setContent(html, false);
@@ -378,18 +410,27 @@ export function NoteEditor({
 
   const handleRawMarkdownChange = (nextMd: string) => {
     setRawMarkdown(nextMd);
+    rawDirtyRef.current = true;
+    const targetNoteId = noteIdRef.current;
+    onChangeNoteRef.current(targetNoteId, { content_md: nextMd });
+
+    if (rawSyncTimerRef.current) {
+      clearTimeout(rawSyncTimerRef.current);
+    }
     if (editor) {
-      // Keep content_json synced lazily without breaking raw typing cursor
-      const html = parseMarkdownToTiptapHtml(nextMd);
-      isApplyingExternalRef.current = true;
-      editor.commands.setContent(html, false);
-      const json = editor.getJSON();
-      const contentJson = JSON.stringify(json);
-      lastEmittedJsonRef.current = contentJson;
-      isApplyingExternalRef.current = false;
-      onChangeNoteRef.current(noteIdRef.current, { content_md: nextMd, content_json: contentJson });
-    } else {
-      onChangeNoteRef.current(noteIdRef.current, { content_md: nextMd });
+      // Debounce Tiptap JSON mirror rebuild so typing in large Raw .md docs stays 60 FPS
+      rawSyncTimerRef.current = setTimeout(() => {
+        rawSyncTimerRef.current = null;
+        if (noteIdRef.current !== targetNoteId || !rawDirtyRef.current) return;
+        const html = parseMarkdownToTiptapHtml(nextMd);
+        isApplyingExternalRef.current = true;
+        editor.commands.setContent(html, false);
+        const json = editor.getJSON();
+        const contentJson = JSON.stringify(json);
+        lastEmittedJsonRef.current = contentJson;
+        isApplyingExternalRef.current = false;
+        onChangeNoteRef.current(targetNoteId, { content_md: nextMd, content_json: contentJson });
+      }, 900);
     }
   };
 
@@ -744,11 +785,33 @@ export function NoteEditor({
           </div>
 
           {!note.is_content_loaded ? (
-            <div className="space-y-3 py-8">
-              <div className="h-4 w-3/4 animate-pulse rounded bg-[var(--surface-hover)]" />
-              <div className="h-4 w-1/2 animate-pulse rounded bg-[var(--surface-hover)]" />
-              <div className="h-4 w-5/6 animate-pulse rounded bg-[var(--surface-hover)]" />
-            </div>
+            contentLoadFailed ? (
+              <div
+                role="alert"
+                className="my-6 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-sidebar)] p-5 text-center text-xs text-[var(--text-secondary)]"
+              >
+                <p className="font-medium text-[var(--text-primary)]">
+                  {isOffline
+                    ? 'Anda sedang offline dan isi catatan ini belum tersimpan di perangkat ini.'
+                    : 'Gagal memuat isi catatan dari server.'}
+                </p>
+                {onRetryLoadContent && (
+                  <button
+                    type="button"
+                    onClick={onRetryLoadContent}
+                    className="mt-3 inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3 py-1.5 text-xs font-semibold text-white hover:opacity-90"
+                  >
+                    Coba Muat Ulang
+                  </button>
+                )}
+              </div>
+            ) : (
+              <div className="space-y-3 py-8">
+                <div className="h-4 w-3/4 animate-pulse rounded bg-[var(--surface-hover)]" />
+                <div className="h-4 w-1/2 animate-pulse rounded bg-[var(--surface-hover)]" />
+                <div className="h-4 w-5/6 animate-pulse rounded bg-[var(--surface-hover)]" />
+              </div>
+            )
           ) : rawMode ? (
             <textarea
               value={rawMarkdown}
