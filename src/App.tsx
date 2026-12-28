@@ -21,7 +21,6 @@ import { CommandPaletteModal } from '@/components/CommandPaletteModal';
 import { RevisionHistoryModal } from '@/components/RevisionHistoryModal';
 import { ConflictModal } from '@/components/ConflictModal';
 import { LockWipeModal } from '@/components/LockWipeModal';
-import { exportNoteAsMarkdown, exportWorkspaceAsZip } from '@/utils/exportZip';
 
 const THEME_STORAGE_KEY = 'mynotes-theme-pref';
 
@@ -41,7 +40,9 @@ export function App() {
   const notes = useLiveQuery(() => db.notes.toArray(), [], [] as LocalNote[]);
 
   const [syncState, setSyncState] = useState<SyncStateSnapshot>(() => syncEngine.getSnapshot());
-  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [sidebarOpen, setSidebarOpen] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 768 : true,
+  );
   const [filter, setFilter] = useState<SidebarFilter>({ kind: 'all' });
   const [activeNoteId, setActiveNoteId] = useState<string | null>(null);
   const [rawMode, setRawMode] = useState(false);
@@ -124,6 +125,9 @@ export function App() {
       if (noteId !== activeNoteId) {
         void syncEngine.flushOutbox();
         setActiveNoteId(noteId);
+      }
+      if (typeof window !== 'undefined' && window.innerWidth < 768) {
+        setSidebarOpen(false);
       }
     },
     [activeNoteId],
@@ -367,12 +371,28 @@ export function App() {
   const handleExportZip = useCallback(async () => {
     try {
       showToast('Exporting workspace archive…');
-      const count = await exportWorkspaceAsZip();
-      showToast(`Exported ${count} note(s) to .zip backup`);
+      const { exportWorkspaceAsZip } = await import('@/utils/exportZip');
+      const { count, unloadedOfflineCount } = await exportWorkspaceAsZip();
+      if (unloadedOfflineCount > 0) {
+        showToast(
+          `Exported ${count} note(s) offline (${unloadedOfflineCount} uncached note(s) had empty bodies)`,
+        );
+      } else {
+        showToast(`Exported ${count} note(s) to .zip backup`);
+      }
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Export failed');
     }
   }, [showToast]);
+
+  const handleExportSingleMarkdown = useCallback(
+    async (note: LocalNote) => {
+      const { exportNoteAsMarkdown } = await import('@/utils/exportZip');
+      exportNoteAsMarkdown(note);
+      showToast('Exported note as .md');
+    },
+    [showToast],
+  );
 
   // Global keyboard shortcuts (PRD §3.5 & §8): Ctrl+K / Cmd+K, Ctrl+\ / Cmd+\, Alt+N
   useEffect(() => {
@@ -418,34 +438,43 @@ export function App() {
         </div>
       )}
 
-      {/* Main 2-Pane Workspace */}
-      <div className="flex min-h-0 flex-1 overflow-hidden">
+      {/* Main 2-Pane Workspace (Overlay drawer on < md screens, persistent 2-pane on >= md) */}
+      <div className="relative flex min-h-0 flex-1 overflow-hidden">
         {sidebarOpen && (
-          <Sidebar
-            folders={folders}
-            notes={notes}
-            activeNoteId={activeNoteId}
-            filter={filter}
-            syncState={syncState}
-            theme={theme}
-            onChangeFilter={setFilter}
-            onSelectNote={handleSelectNote}
-            onCreateNote={handleCreateNote}
-            onCreateFolder={handleCreateFolder}
-            onRenameFolder={handleRenameFolder}
-            onDeleteFolder={handleDeleteFolder}
-            onRenameNote={handleRenameNote}
-            onMoveNoteToFolder={handleMoveNoteToFolder}
-            onDeleteNote={handleDeleteNote}
-            onRestoreNote={handleRestoreNote}
-            onTogglePin={handleTogglePin}
-            onOpenCommandPalette={() => setCommandPaletteOpen(true)}
-            onImportMarkdownFiles={handleImportMarkdownFiles}
-            onExportZip={handleExportZip}
-            onManualSync={() => void syncEngine.syncNow()}
-            onChangeTheme={setTheme}
-            onOpenLockWipe={() => setLockWipeOpen(true)}
-          />
+          <>
+            <div
+              aria-hidden="true"
+              onClick={() => setSidebarOpen(false)}
+              className="fixed inset-0 z-30 bg-black/45 backdrop-blur-[1px] md:hidden"
+            />
+            <div className="fixed inset-y-0 left-0 z-40 flex h-full md:static md:z-auto">
+              <Sidebar
+                folders={folders}
+                notes={notes}
+                activeNoteId={activeNoteId}
+                filter={filter}
+                syncState={syncState}
+                theme={theme}
+                onChangeFilter={setFilter}
+                onSelectNote={handleSelectNote}
+                onCreateNote={handleCreateNote}
+                onCreateFolder={handleCreateFolder}
+                onRenameFolder={handleRenameFolder}
+                onDeleteFolder={handleDeleteFolder}
+                onRenameNote={handleRenameNote}
+                onMoveNoteToFolder={handleMoveNoteToFolder}
+                onDeleteNote={handleDeleteNote}
+                onRestoreNote={handleRestoreNote}
+                onTogglePin={handleTogglePin}
+                onOpenCommandPalette={() => setCommandPaletteOpen(true)}
+                onImportMarkdownFiles={handleImportMarkdownFiles}
+                onExportZip={handleExportZip}
+                onManualSync={() => void syncEngine.syncNow()}
+                onChangeTheme={setTheme}
+                onOpenLockWipe={() => setLockWipeOpen(true)}
+              />
+            </div>
+          </>
         )}
 
         {/* Right Pane: Editor Header + Writing Canvas */}
@@ -457,6 +486,7 @@ export function App() {
                 onClick={() => setSidebarOpen((prev) => !prev)}
                 title="Toggle sidebar (Ctrl+\)"
                 aria-label="Toggle sidebar"
+                aria-expanded={sidebarOpen}
                 className="rounded-lg p-1.5 text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]"
               >
                 <PanelLeft className="h-4 w-4" />
@@ -515,10 +545,7 @@ export function App() {
 
                 <button
                   type="button"
-                  onClick={() => {
-                    exportNoteAsMarkdown(activeNote);
-                    showToast('Exported note as .md');
-                  }}
+                  onClick={() => void handleExportSingleMarkdown(activeNote)}
                   title="Export note as .md"
                   className="inline-flex items-center gap-1 rounded-lg px-2 py-1.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]"
                 >

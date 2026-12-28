@@ -52,11 +52,12 @@ describe('verifyCloudflareAccessJwt', () => {
   const baseClaims = {
     aud: ['test-aud-123'],
     email: 'owner@example.com',
+    iss: 'https://team.cloudflareaccess.com',
     exp: now + 3600,
     iat: now - 60,
   };
 
-  it('accepts a valid RS256 token matching exp, aud, and owner email', async () => {
+  it('accepts a valid RS256 token matching exp, iss, aud, and owner email', async () => {
     const { token, publicJwk } = await createSignedRs256Jwt(baseClaims);
     const result = await verifyCloudflareAccessJwt({
       token,
@@ -68,6 +69,23 @@ describe('verifyCloudflareAccessJwt', () => {
     });
     expect(result.valid).toBe(true);
     expect(result.email).toBe('owner@example.com');
+  });
+
+  it('rejects a token with mismatched iss claim', async () => {
+    const { token, publicJwk } = await createSignedRs256Jwt({
+      ...baseClaims,
+      iss: 'https://evil-team.cloudflareaccess.com',
+    });
+    const result = await verifyCloudflareAccessJwt({
+      token,
+      teamDomain: 'team.cloudflareaccess.com',
+      expectedAud: 'test-aud-123',
+      expectedEmail: 'owner@example.com',
+      nowSeconds: now,
+      getJwks: async () => [publicJwk],
+    });
+    expect(result.valid).toBe(false);
+    expect(result.reason).toContain('issuer');
   });
 
   it('rejects an expired token', async () => {

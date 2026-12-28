@@ -23,9 +23,9 @@ export function ConflictModal({ conflict, onResolve }: ConflictModalProps) {
           <div className="flex items-start gap-3 border-b border-[var(--border-subtle)] bg-amber-500/10 px-5 py-4">
             <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-amber-500" />
             <div>
-              <h1 id="conflict-dialog-title" className="text-base font-semibold">
+              <h2 id="conflict-dialog-title" className="text-base font-semibold">
                 Sync Conflict Detected (409 Conflict)
-              </h1>
+              </h2>
               <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
                 &ldquo;{conflict.localNote.title}&rdquo; was modified on another device while you had local edits. Choose how to resolve safely — nothing has been overwritten.
               </p>

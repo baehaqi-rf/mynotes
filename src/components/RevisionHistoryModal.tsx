@@ -63,9 +63,9 @@ export function RevisionHistoryModal({
         <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-5 py-3.5">
           <div className="flex items-center gap-2.5">
             <History className="h-4 w-4 text-[var(--accent)]" />
-            <h1 id="revisions-dialog-title" className="text-sm font-semibold">
+            <h2 id="revisions-dialog-title" className="text-sm font-semibold">
               Revision History — {noteTitle || 'Untitled'}
-            </h1>
+            </h2>
             <span className="rounded-full bg-[var(--surface-active)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)]">
               Up to 10 snapshots
             </span>

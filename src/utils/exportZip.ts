@@ -78,9 +78,10 @@ function buildFolderPathMap(folders: FolderRecord[]): Map<string, string> {
  */
 export async function exportWorkspaceAsZip(
   onProgress?: (fetchedCount: number) => void,
-): Promise<number> {
+): Promise<{ count: number; unloadedOfflineCount: number }> {
   let allNotes: ExportBatchNote[] = [];
   let allFolders: FolderRecord[] = [];
+  let unloadedOfflineCount = 0;
 
   if (navigator.onLine) {
     let cursor = 0;
@@ -98,6 +99,7 @@ export async function exportWorkspaceAsZip(
   } else {
     const localFolders = await db.folders.filter((f) => f.deleted_at === null).toArray();
     const localNotes = await db.notes.filter((n) => n.deleted_at === null).toArray();
+    unloadedOfflineCount = localNotes.filter((n) => !n.is_content_loaded).length;
     allFolders = localFolders;
     allNotes = localNotes.map((n) => ({
       id: n.id,
@@ -153,5 +155,5 @@ export async function exportWorkspaceAsZip(
   const blob = new Blob([copy.buffer], { type: 'application/zip' });
   const dateTag = new Date().toISOString().slice(0, 10);
   triggerBlobDownload(blob, `mynotes-backup-${dateTag}.zip`);
-  return allNotes.length;
+  return { count: allNotes.length, unloadedOfflineCount };
 }

@@ -24,10 +24,10 @@ export default defineConfig({
     rollupOptions: {
       output: {
         manualChunks(id) {
-          if (
-            (id.includes('node_modules/shiki') || id.includes('node_modules/@shikijs')) &&
-            !id.includes('/langs/')
-          ) {
+          if (id.includes('node_modules/shiki') || id.includes('node_modules/@shikijs')) {
+            if (id.includes('/langs/')) {
+              return undefined;
+            }
             return 'shiki-core';
           }
           if (id.includes('node_modules/@tiptap') || id.includes('node_modules/prosemirror')) {
@@ -38,6 +38,12 @@ export default defineConfig({
           }
           if (id.includes('node_modules/dexie')) {
             return 'dexie';
+          }
+          if (id.includes('node_modules/marked') || id.includes('node_modules/dompurify')) {
+            return 'markdown-vendor';
+          }
+          if (id.includes('node_modules/fflate')) {
+            return 'archive';
           }
         },
       },

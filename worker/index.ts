@@ -53,8 +53,28 @@ interface RawNoteMetaRow {
   deleted_at: number | null;
 }
 
-const BASE64_IMAGE_REGEX = /data:image\/(?:png|jpe?g|webp|gif|bmp|avif);base64,[A-Za-z0-9+/=]{100,}/i;
+const BASE64_IMAGE_REGEX =
+  /data:image\/(?:png|jpe?g|webp|gif|bmp|avif|svg\+xml);base64,[A-Za-z0-9+/=]{100,}/i;
 const MAX_ATTACHMENT_SIZE_BYTES = 25 * 1024 * 1024; // 25 MB limit per attachment
+const INLINE_SAFE_IMAGE_TYPES = new Set([
+  'image/webp',
+  'image/png',
+  'image/jpeg',
+  'image/gif',
+  'image/avif',
+]);
+
+async function resolveValidFolderId(
+  db: D1Database,
+  folderId: string | null | undefined,
+): Promise<string | null> {
+  if (!folderId) return null;
+  const row = await db
+    .prepare('SELECT id FROM folders WHERE id = ? AND deleted_at IS NULL')
+    .bind(folderId)
+    .first<{ id: string }>();
+  return row ? row.id : null;
+}
 
 function parseTags(raw: string | null | undefined): string[] {
   if (!raw) return [];
@@ -126,6 +146,30 @@ function sanitizeFileName(name: string): string {
 
 export function createApp() {
   const app = new Hono<{ Bindings: Env; Variables: AuthVariables }>();
+
+  // Global baseline security headers
+  app.use('*', async (c, next) => {
+    await next();
+    c.header('X-Content-Type-Options', 'nosniff');
+    c.header('Referrer-Policy', 'strict-origin-when-cross-origin');
+    c.header('X-Frame-Options', 'DENY');
+  });
+
+  // Structured global error handler
+  app.onError((err, c) => {
+    const message = err instanceof Error ? err.message : 'Internal server error';
+    if (err instanceof SyntaxError || /JSON/i.test(message)) {
+      return c.json({ error: 'bad_request', message: 'Invalid JSON request body' }, 400);
+    }
+    if (/SQLITE_TOOBIG|too big|string or blob too big/i.test(message)) {
+      return c.json(
+        { error: 'payload_too_large', message: 'Note content exceeds D1 row size limit' },
+        413,
+      );
+    }
+    console.error('[MyNotes API Error]', message);
+    return c.json({ error: 'internal_error', message: 'Unexpected server error' }, 500);
+  });
 
   // Protect all /api/* routes with Cloudflare Access JWT verification
   app.use('/api/*', cfAccessAuthMiddleware);
@@ -310,17 +354,52 @@ export function createApp() {
     }
 
     const now = Date.now();
-    const [, , updatedRes] = await c.env.DB.batch([
+    const [childFoldersRes, folderNotesRes] = await c.env.DB.batch([
+      c.env.DB.prepare('SELECT id FROM folders WHERE parent_id = ? AND deleted_at IS NULL').bind(id),
+      c.env.DB.prepare('SELECT id FROM notes WHERE folder_id = ?').bind(id),
+    ]);
+    const childFolderIds = ((childFoldersRes.results ?? []) as Array<{ id: string }>).map(
+      (r) => r.id,
+    );
+    const affectedNoteIds = ((folderNotesRes.results ?? []) as Array<{ id: string }>).map(
+      (r) => r.id,
+    );
+
+    const statements: D1PreparedStatement[] = [
       c.env.DB.prepare('UPDATE sync_counter SET current_seq = current_seq + 1 WHERE id = 1'),
       c.env.DB.prepare(
         `UPDATE folders
          SET deleted_at = ?, updated_at = ?, sync_seq = (SELECT current_seq FROM sync_counter WHERE id = 1)
          WHERE id = ?`,
       ).bind(now, now, id),
-      c.env.DB.prepare('SELECT * FROM folders WHERE id = ?').bind(id),
-    ]);
+    ];
 
-    const updated = updatedRes.results?.[0] as unknown as RawFolderRow;
+    for (const childId of childFolderIds) {
+      statements.push(
+        c.env.DB.prepare('UPDATE sync_counter SET current_seq = current_seq + 1 WHERE id = 1'),
+        c.env.DB.prepare(
+          `UPDATE folders
+           SET parent_id = ?, updated_at = ?, sync_seq = (SELECT current_seq FROM sync_counter WHERE id = 1)
+           WHERE id = ?`,
+        ).bind(existing.parent_id, now, childId),
+      );
+    }
+
+    for (const noteId of affectedNoteIds) {
+      statements.push(
+        c.env.DB.prepare('UPDATE sync_counter SET current_seq = current_seq + 1 WHERE id = 1'),
+        c.env.DB.prepare(
+          `UPDATE notes
+           SET folder_id = NULL, updated_at = ?, sync_seq = (SELECT current_seq FROM sync_counter WHERE id = 1)
+           WHERE id = ?`,
+        ).bind(now, noteId),
+      );
+    }
+
+    statements.push(c.env.DB.prepare('SELECT * FROM folders WHERE id = ?').bind(id));
+
+    const batchResults = await c.env.DB.batch(statements);
+    const updated = batchResults[batchResults.length - 1].results?.[0] as unknown as RawFolderRow;
     return c.json(mapFolderRow(updated));
   });
 
@@ -359,7 +438,7 @@ export function createApp() {
     }>();
 
     const id = body.id?.trim() || crypto.randomUUID();
-    const folderId = body.folder_id ?? null;
+    const folderId = await resolveValidFolderId(c.env.DB, body.folder_id);
     const title = (body.title ?? 'Untitled').trim().slice(0, 300) || 'Untitled';
     const contentJson = typeof body.content_json === 'string' ? body.content_json : '{}';
     const contentMd = typeof body.content_md === 'string' ? body.content_md : '';
@@ -443,7 +522,10 @@ export function createApp() {
       );
     }
 
-    const nextFolderId = body.folder_id !== undefined ? body.folder_id : existing.folder_id;
+    const nextFolderId =
+      body.folder_id !== undefined
+        ? await resolveValidFolderId(c.env.DB, body.folder_id)
+        : existing.folder_id;
     const nextTitle =
       body.title !== undefined ? body.title.trim().slice(0, 300) || 'Untitled' : existing.title;
     const nextContentJson =
@@ -700,9 +782,14 @@ export function createApp() {
   // 11. GET /api/attachments/:key{.+} — Stream private file from R2
   app.get('/api/attachments/:key{.+}', async (c) => {
     const rawKey = c.req.param('key');
-    const key = decodeURIComponent(rawKey);
+    let key: string;
+    try {
+      key = decodeURIComponent(rawKey);
+    } catch {
+      return c.json({ error: 'bad_request', message: 'Malformed attachment key encoding' }, 400);
+    }
 
-    if (!key || key.includes('..')) {
+    if (!key || key.includes('..') || key.startsWith('/') || key.includes('\\') || key.includes('\0')) {
       return c.json({ error: 'bad_request', message: 'Invalid attachment key' }, 400);
     }
 
@@ -717,9 +804,12 @@ export function createApp() {
     headers.set('Cache-Control', 'private, max-age=31536000, immutable');
     headers.set('X-Content-Type-Options', 'nosniff');
 
-    const contentType = headers.get('content-type') || 'application/octet-stream';
-    if (!contentType.startsWith('image/')) {
+    const rawContentType = headers.get('content-type') || 'application/octet-stream';
+    const normalizedType = rawContentType.split(';')[0].trim().toLowerCase();
+    if (!INLINE_SAFE_IMAGE_TYPES.has(normalizedType)) {
+      // Force download + sandbox CSP for SVGs, HTML, PDFs, and arbitrary files to prevent same-origin Stored XSS
       headers.set('Content-Disposition', 'attachment');
+      headers.set('Content-Security-Policy', "default-src 'none'; sandbox");
     }
 
     return new Response(object.body, { headers });

@@ -1,7 +1,6 @@
 import { Extension } from '@tiptap/core';
 import { Plugin, PluginKey } from '@tiptap/pm/state';
 import { parseClipboardTable, sanitizePastedDocumentHtml } from '@/editor/excelPasteParser';
-import { parseCsvText, parseXlsxArrayBuffer } from '@/editor/xlsxParser';
 import { dataUriToBlob, uploadOrQueueImage } from '@/sync/imageUpload';
 
 export interface ExcelAndMediaOptions {
@@ -122,6 +121,7 @@ export const ExcelAndMediaExtension = Extension.create<ExcelAndMediaOptions>({
 
     const handleSpreadsheetFile = async (file: File) => {
       try {
+        const { parseCsvText, parseXlsxArrayBuffer } = await import('@/editor/xlsxParser');
         const lower = file.name.toLowerCase();
         const payload = lower.endsWith('.csv')
           ? parseCsvText(await file.text(), file.name)

@@ -270,6 +270,8 @@ export function SlashCommandOverlay({ editor, triggerImageUpload }: SlashMenuPro
 
   return (
     <div
+      role="listbox"
+      aria-label="Insert block commands"
       style={{ top: `${menuState.top}px`, left: `${menuState.left}px` }}
       className="fixed z-50 w-72 max-h-80 overflow-y-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-elevated)] p-1.5 shadow-xl"
     >
@@ -283,6 +285,8 @@ export function SlashCommandOverlay({ editor, triggerImageUpload }: SlashMenuPro
           <button
             key={item.id}
             type="button"
+            role="option"
+            aria-selected={isSelected}
             onMouseDown={(e) => {
               e.preventDefault();
               executeItem(item);

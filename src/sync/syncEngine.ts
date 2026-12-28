@@ -9,8 +9,9 @@ import {
   setSyncMetaString,
   type LocalFolder,
   type LocalNote,
+  type OutboxItem,
 } from '@/db/dexie';
-import { apiClient, ConflictError, SessionExpiredError } from '@/sync/apiClient';
+import { ApiError, apiClient, ConflictError, SessionExpiredError } from '@/sync/apiClient';
 import {
   broadcastSyncEvent,
   closeSyncBroadcast,
@@ -99,9 +100,21 @@ class SyncEngine {
         this.setState({ status: 'session_expired' });
       } else if (msg.type === 'wiped') {
         window.location.href = '/cdn-cgi/access/logout';
+      } else if (msg.type === 'note_changed' || msg.type === 'folder_changed') {
+        // Refresh outbox count when another tab mutates local IndexedDB
+        void this.refreshPendingCount();
       } else if (msg.type === 'sync_completed') {
         void this.refreshPendingCount();
-        this.setState({ lastSyncedAt: Date.now(), status: navigator.onLine ? 'idle' : 'offline' });
+        this.setState({
+          lastSyncedAt: Date.now(),
+          status: navigator.onLine ? 'idle' : 'offline',
+          errorMessage: null,
+        });
+        void getLastSyncSeq().then((localSeq) => {
+          if (msg.latestSeq > localSeq && navigator.onLine) {
+            void this.pullDelta();
+          }
+        });
       }
     });
 
@@ -133,8 +146,8 @@ class SyncEngine {
   }
 
   private handleOnline = () => {
-    if (this.state.status === 'offline') {
-      this.setState({ status: 'idle' });
+    if (this.state.status === 'offline' || this.state.status === 'error') {
+      this.setState({ status: 'idle', errorMessage: null });
     }
     void this.syncNow();
   };
@@ -221,6 +234,7 @@ class SyncEngine {
 
   /**
    * Lazy-load a note's full content_json and content_md when opened if not yet cached locally.
+   * Preserves unsynced local metadata (e.g. sidebar rename or folder move) if queued in outbox.
    */
   async ensureNoteContentLoaded(noteId: string): Promise<LocalNote | undefined> {
     const local = await db.notes.get(noteId);
@@ -231,21 +245,35 @@ class SyncEngine {
 
     try {
       const fullNote = await apiClient.getNote(noteId);
-      const updated: LocalNote = {
-        id: fullNote.id,
-        folder_id: fullNote.folder_id,
-        title: fullNote.title,
-        content_json: fullNote.content_json,
-        content_md: fullNote.content_md,
-        tags: fullNote.tags,
-        is_pinned: fullNote.is_pinned,
-        version: fullNote.version,
-        sync_seq: fullNote.sync_seq,
-        created_at: fullNote.created_at,
-        updated_at: fullNote.updated_at,
-        deleted_at: fullNote.deleted_at,
-        is_content_loaded: true,
-      };
+      const pendingLocal = await db.outbox
+        .where('entity_id')
+        .equals(noteId)
+        .filter((o) => o.entity_type === 'note')
+        .first();
+
+      const updated: LocalNote = pendingLocal
+        ? {
+            ...local,
+            content_json: fullNote.content_json,
+            content_md: fullNote.content_md,
+            is_content_loaded: true,
+          }
+        : {
+            id: fullNote.id,
+            folder_id: fullNote.folder_id,
+            title: fullNote.title,
+            content_json: fullNote.content_json,
+            content_md: fullNote.content_md,
+            tags: fullNote.tags,
+            is_pinned: fullNote.is_pinned,
+            version: fullNote.version,
+            sync_seq: fullNote.sync_seq,
+            created_at: fullNote.created_at,
+            updated_at: fullNote.updated_at,
+            deleted_at: fullNote.deleted_at,
+            is_content_loaded: true,
+          };
+
       await db.notes.put(updated);
       broadcastSyncEvent({ type: 'note_changed', noteId });
       return updated;
@@ -282,7 +310,12 @@ class SyncEngine {
       const existingOutbox = await db.outbox
         .where('entity_id')
         .equals(note.id)
-        .filter((item) => item.entity_type === 'note' && item.operation !== 'delete' && item.operation !== 'hard_delete')
+        .filter(
+          (item) =>
+            item.entity_type === 'note' &&
+            item.operation !== 'delete' &&
+            item.operation !== 'hard_delete',
+        )
         .first();
 
       const payload: Record<string, unknown> = {
@@ -326,9 +359,14 @@ class SyncEngine {
 
   async deleteNoteLocal(noteId: string, hard = false) {
     const now = Date.now();
-    await db.transaction('rw', [db.notes, db.outbox], async () => {
+    await db.transaction('rw', [db.notes, db.outbox, db.pending_blobs], async () => {
       if (hard) {
         await db.notes.delete(noteId);
+        // Clean up any offline blobs queued for a permanently deleted note
+        const orphanBlobs = await db.pending_blobs.where('note_id').equals(noteId).toArray();
+        for (const blob of orphanBlobs) {
+          await db.pending_blobs.delete(blob.id);
+        }
       } else {
         await db.notes.update(noteId, { deleted_at: now, updated_at: now });
       }
@@ -428,11 +466,23 @@ class SyncEngine {
   async deleteFolderLocal(folderId: string) {
     const now = Date.now();
     await db.transaction('rw', [db.folders, db.notes, db.outbox], async () => {
+      const targetFolder = await db.folders.get(folderId);
+      const fallbackParentId = targetFolder?.parent_id ?? null;
+
       await db.folders.update(folderId, { deleted_at: now, updated_at: now });
-      // Move notes in deleted folder to root locally to match ON DELETE SET NULL semantics
+
+      // Reparent direct child subfolders so they remain visible in the folder tree
+      const childFolders = await db.folders.where('parent_id').equals(folderId).toArray();
+      for (const child of childFolders) {
+        if (child.deleted_at === null) {
+          await db.folders.update(child.id, { parent_id: fallbackParentId, updated_at: now });
+        }
+      }
+
+      // Move notes in deleted folder to root locally to match server soft-delete behavior
       const folderNotes = await db.notes.where('folder_id').equals(folderId).toArray();
       for (const n of folderNotes) {
-        await db.notes.update(n.id, { folder_id: null });
+        await db.notes.update(n.id, { folder_id: null, updated_at: now });
       }
 
       const existing = await db.outbox
@@ -463,10 +513,17 @@ class SyncEngine {
 
   /**
    * Flush offline image blobs to R2 and replace `pending-blob://<id>` references inside notes.
+   * Ensures an update outbox entry exists so the server receives the final R2 URL.
    */
   private async flushPendingBlobs(): Promise<void> {
     const blobs = await db.pending_blobs.orderBy('created_at').toArray();
     for (const item of blobs) {
+      const noteExists = await db.notes.get(item.note_id);
+      if (!noteExists) {
+        await db.pending_blobs.delete(item.id);
+        continue;
+      }
+
       const uploaded = await apiClient.uploadAttachment(item.note_id, item.blob, item.file_name);
       const placeholder = `pending-blob://${item.id}`;
 
@@ -476,11 +533,21 @@ class SyncEngine {
           const nextJson = note.content_json.split(placeholder).join(uploaded.url);
           const nextMd = note.content_md.split(placeholder).join(uploaded.url);
           if (nextJson !== note.content_json || nextMd !== note.content_md) {
-            await db.notes.update(note.id, { content_json: nextJson, content_md: nextMd });
+            const now = Date.now();
+            await db.notes.update(note.id, {
+              content_json: nextJson,
+              content_md: nextMd,
+              updated_at: now,
+            });
             const outboxItem = await db.outbox
               .where('entity_id')
               .equals(note.id)
-              .filter((o) => o.entity_type === 'note')
+              .filter(
+                (o) =>
+                  o.entity_type === 'note' &&
+                  o.operation !== 'delete' &&
+                  o.operation !== 'hard_delete',
+              )
               .first();
             if (outboxItem && outboxItem.id !== undefined) {
               await db.outbox.update(outboxItem.id, {
@@ -489,6 +556,24 @@ class SyncEngine {
                   content_json: nextJson,
                   content_md: nextMd,
                 },
+                created_at: now,
+              });
+            } else {
+              await db.outbox.add({
+                entity_type: 'note',
+                entity_id: note.id,
+                operation: 'update',
+                payload: {
+                  id: note.id,
+                  folder_id: note.folder_id,
+                  title: note.title,
+                  content_json: nextJson,
+                  content_md: nextMd,
+                  tags: note.tags,
+                  is_pinned: note.is_pinned,
+                  version: note.version,
+                },
+                created_at: now,
               });
             }
           }
@@ -498,9 +583,83 @@ class SyncEngine {
     }
   }
 
+  /**
+   * Safely deletes an outbox entry only if it was NOT modified by newer user edits
+   * while the network request was in flight. If newer edits arrived, preserves the
+   * entry, advances its version/operation, and requests a follow-up push.
+   */
+  private async finalizeOutboxItem(
+    item: OutboxItem,
+    syncedVersion?: number,
+  ): Promise<boolean> {
+    if (item.id === undefined) return false;
+    const latest = await db.outbox.get(item.id);
+    if (!latest) return false;
+
+    if (latest.created_at === item.created_at) {
+      await db.outbox.delete(item.id);
+      return false;
+    }
+
+    // User edited the same entity while the previous push was in flight — keep the newer changes!
+    const nextPayload: Record<string, unknown> = { ...latest.payload };
+    if (typeof syncedVersion === 'number') {
+      nextPayload.version = syncedVersion;
+    }
+    await db.outbox.update(item.id, {
+      operation: item.operation === 'create' ? 'update' : latest.operation,
+      payload: nextPayload,
+    });
+    return true;
+  }
+
+  private async processOutboxBatch(
+    items: OutboxItem[],
+  ): Promise<{ hadFatalError: boolean; firstError: string | null; needsFollowUp: boolean }> {
+    let firstError: string | null = null;
+    let needsFollowUp = false;
+
+    for (const item of items) {
+      try {
+        let syncedVersion: number | undefined;
+        if (item.entity_type === 'folder') {
+          await this.pushFolderOutboxItem(item);
+        } else {
+          syncedVersion = await this.pushNoteOutboxItem(item);
+        }
+        const followUp = await this.finalizeOutboxItem(item, syncedVersion);
+        if (followUp) needsFollowUp = true;
+      } catch (err) {
+        if (err instanceof SessionExpiredError) {
+          this.handleSyncError(err);
+          return { hadFatalError: true, firstError: err.message, needsFollowUp };
+        }
+        if (err instanceof ConflictError) {
+          // Conflict modal state is set in pushNoteOutboxItem; continue syncing unrelated items
+          firstError ??= err.message;
+          continue;
+        }
+        if (err instanceof ApiError) {
+          // Non-network API rejection (e.g. 400/413): record error and continue unrelated items
+          firstError ??= err.message;
+          continue;
+        }
+        // Network failure / offline: stop batch cleanly
+        this.handleSyncError(err);
+        return {
+          hadFatalError: true,
+          firstError: err instanceof Error ? err.message : 'Network error',
+          needsFollowUp,
+        };
+      }
+    }
+
+    return { hadFatalError: false, firstError, needsFollowUp };
+  }
+
   async flushOutbox(): Promise<void> {
     if (this.isFlushing || !navigator.onLine) return;
-    if (this.state.status === 'session_expired' || this.state.conflict) return;
+    if (this.state.status === 'session_expired') return;
 
     const [outboxCount, blobCount] = await Promise.all([
       db.outbox.count(),
@@ -511,30 +670,55 @@ class SyncEngine {
     this.isFlushing = true;
     this.setState({ status: 'syncing', errorMessage: null });
 
+    let needsFollowUp = false;
+    let firstError: string | null = null;
+
     try {
+      // Phase 1: Push folder creates/updates & note creates FIRST so D1 foreign keys exist
+      // before uploading offline image blobs to /api/attachments.
+      const initialItems = await db.outbox.orderBy('id').toArray();
+      const createPhase = initialItems.filter(
+        (i) =>
+          (i.entity_type === 'folder' && i.operation !== 'delete') ||
+          (i.entity_type === 'note' && i.operation === 'create'),
+      );
+      if (createPhase.length > 0) {
+        const res1 = await this.processOutboxBatch(createPhase);
+        needsFollowUp = needsFollowUp || res1.needsFollowUp;
+        firstError ??= res1.firstError;
+        if (res1.hadFatalError) return;
+      }
+
+      // Phase 2: Upload offline pending image blobs (now safe against D1 attachments.note_id FK)
       await this.flushPendingBlobs();
 
-      const items = await db.outbox.orderBy('id').toArray();
-      for (const item of items) {
-        if (item.entity_type === 'folder') {
-          await this.pushFolderOutboxItem(item);
-        } else {
-          await this.pushNoteOutboxItem(item);
-        }
-        if (item.id !== undefined) {
-          await db.outbox.delete(item.id);
-        }
+      // Phase 3: Push remaining note updates, deletes, and folder deletes (including URL swaps from Phase 2)
+      const remainingItems = await db.outbox.orderBy('id').toArray();
+      if (remainingItems.length > 0) {
+        const res2 = await this.processOutboxBatch(remainingItems);
+        needsFollowUp = needsFollowUp || res2.needsFollowUp;
+        firstError ??= res2.firstError;
+        if (res2.hadFatalError) return;
       }
 
       await this.refreshPendingCount();
-      this.setState({ status: 'idle', lastSyncedAt: Date.now() });
-      const seq = await getLastSyncSeq();
-      broadcastSyncEvent({ type: 'sync_completed', latestSeq: seq });
+      if (this.state.conflict) {
+        this.setState({ status: 'conflict' });
+      } else if (firstError) {
+        this.setState({ status: 'error', errorMessage: firstError });
+      } else {
+        this.setState({ status: 'idle', lastSyncedAt: Date.now(), errorMessage: null });
+        const seq = await getLastSyncSeq();
+        broadcastSyncEvent({ type: 'sync_completed', latestSeq: seq });
+      }
     } catch (err) {
       this.handleSyncError(err);
     } finally {
       this.isFlushing = false;
       await this.refreshPendingCount();
+      if (needsFollowUp && navigator.onLine && this.getSnapshot().status !== 'session_expired') {
+        this.schedulePush();
+      }
     }
   }
 
@@ -567,7 +751,7 @@ class SyncEngine {
     entity_id: string;
     operation: string;
     payload: Record<string, unknown>;
-  }) {
+  }): Promise<number | undefined> {
     if (item.operation === 'create') {
       const created = await apiClient.createNote(
         item.payload as {
@@ -586,7 +770,10 @@ class SyncEngine {
         updated_at: created.updated_at,
         created_at: created.created_at,
       });
-    } else if (item.operation === 'update') {
+      return created.version;
+    }
+
+    if (item.operation === 'update') {
       try {
         const updated = await apiClient.updateNote(item.entity_id, item.payload);
         await db.notes.update(updated.id, {
@@ -595,6 +782,7 @@ class SyncEngine {
           updated_at: updated.updated_at,
           deleted_at: updated.deleted_at,
         });
+        return updated.version;
       } catch (err) {
         if (err instanceof ConflictError) {
           const localNote = await db.notes.get(item.entity_id);
@@ -613,7 +801,9 @@ class SyncEngine {
         }
         throw err;
       }
-    } else if (item.operation === 'delete') {
+    }
+
+    if (item.operation === 'delete') {
       const deleted = await apiClient.deleteNote(item.entity_id, false);
       if ('sync_seq' in deleted) {
         await db.notes.update(item.entity_id, {
@@ -622,9 +812,13 @@ class SyncEngine {
           updated_at: deleted.updated_at,
         });
       }
-    } else if (item.operation === 'hard_delete') {
+      return undefined;
+    }
+
+    if (item.operation === 'hard_delete') {
       await apiClient.deleteNote(item.entity_id, true);
     }
+    return undefined;
   }
 
   /**
@@ -678,7 +872,7 @@ class SyncEngine {
         hasMore = delta.has_more;
       }
 
-      this.setState({ status: 'idle', lastSyncedAt: Date.now() });
+      this.setState({ status: 'idle', lastSyncedAt: Date.now(), errorMessage: null });
       broadcastSyncEvent({ type: 'sync_completed', latestSeq: cursor });
     } catch (err) {
       this.handleSyncError(err);
@@ -704,7 +898,7 @@ class SyncEngine {
         await db.notes.put({ ...serverNote, is_content_loaded: true });
         if (outboxId !== undefined) await db.outbox.delete(outboxId);
       });
-      this.setState({ conflict: null, status: 'idle' });
+      this.setState({ conflict: null, status: 'idle', errorMessage: null });
       broadcastSyncEvent({ type: 'note_changed', noteId: serverNote.id });
       await this.refreshPendingCount();
       return serverNote.id;
@@ -725,7 +919,7 @@ class SyncEngine {
           await db.notes.put({ ...overwritten, is_content_loaded: true });
           if (outboxId !== undefined) await db.outbox.delete(outboxId);
         });
-        this.setState({ conflict: null, status: 'idle', lastSyncedAt: Date.now() });
+        this.setState({ conflict: null, status: 'idle', lastSyncedAt: Date.now(), errorMessage: null });
         broadcastSyncEvent({ type: 'note_changed', noteId: overwritten.id });
         await this.refreshPendingCount();
         return overwritten.id;
@@ -774,7 +968,7 @@ class SyncEngine {
       });
     });
 
-    this.setState({ conflict: null, status: 'idle' });
+    this.setState({ conflict: null, status: 'idle', errorMessage: null });
     broadcastSyncEvent({ type: 'note_changed', noteId: serverNote.id });
     broadcastSyncEvent({ type: 'note_changed', noteId: copyId });
     await this.refreshPendingCount();
@@ -803,15 +997,11 @@ class SyncEngine {
 
   private handleSyncError(err: unknown) {
     if (err instanceof SessionExpiredError) {
-      this.setState({
-        status: 'session_expired',
-        errorMessage: err.message,
-      });
+      this.setState({ status: 'session_expired', errorMessage: err.message });
       broadcastSyncEvent({ type: 'session_expired' });
       return;
     }
     if (err instanceof ConflictError) {
-      // Already handled in pushNoteOutboxItem
       return;
     }
     if (!navigator.onLine) {
@@ -820,7 +1010,7 @@ class SyncEngine {
     }
     this.setState({
       status: 'error',
-      errorMessage: err instanceof Error ? err.message : 'Sync error',
+      errorMessage: err instanceof Error ? err.message : 'Sync failed',
     });
   }
 }

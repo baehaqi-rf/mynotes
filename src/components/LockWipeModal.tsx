@@ -27,9 +27,9 @@ export function LockWipeModal({
             <ShieldAlert className="h-5 w-5" />
           </div>
           <div>
-            <h1 id="lock-wipe-title" className="text-base font-semibold text-[var(--text-primary)]">
+            <h2 id="lock-wipe-title" className="text-base font-semibold text-[var(--text-primary)]">
               Lock &amp; Wipe Local Cache?
-            </h1>
+            </h2>
             <p className="mt-1 text-xs leading-relaxed text-[var(--text-secondary)]">
               This will permanently delete the local IndexedDB database, clear localStorage, close multi-tab sync channels, and sign you out of Cloudflare Access. Safe for shared or office computers.
             </p>

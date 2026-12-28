@@ -150,7 +150,16 @@ export async function verifyCloudflareAccessJwt(
     return { valid: false, reason: 'JWT not yet valid' };
   }
 
-  // 2. Validate audience (aud === env.CF_ACCESS_AUD)
+  // 2. Validate issuer (iss === https://<teamDomain>) when present
+  const normalizedDomain = teamDomain.replace(/^https?:\/\//, '').replace(/\/+$/, '').toLowerCase();
+  if (typeof payload.iss === 'string' && payload.iss.trim().length > 0) {
+    const normalizedIss = payload.iss.trim().replace(/\/+$/, '').toLowerCase();
+    if (normalizedIss !== `https://${normalizedDomain}`) {
+      return { valid: false, reason: 'JWT issuer mismatch' };
+    }
+  }
+
+  // 3. Validate audience (aud === env.CF_ACCESS_AUD)
   if (!expectedAud) {
     return { valid: false, reason: 'Server missing CF_ACCESS_AUD configuration' };
   }
@@ -163,7 +172,7 @@ export async function verifyCloudflareAccessJwt(
     return { valid: false, reason: 'JWT audience mismatch' };
   }
 
-  // 3. Validate owner email (email === env.OWNER_EMAIL)
+  // 4. Validate owner email (email === env.OWNER_EMAIL)
   if (!expectedEmail || typeof payload.email !== 'string') {
     return { valid: false, reason: 'Missing email claim or OWNER_EMAIL' };
   }
@@ -171,7 +180,7 @@ export async function verifyCloudflareAccessJwt(
     return { valid: false, reason: 'JWT email does not match owner' };
   }
 
-  // 4. Verify cryptographic signature against Cloudflare Access public keys
+  // 5. Verify cryptographic signature against Cloudflare Access public keys
   let keys = await getJwks(teamDomain, false);
   let matchingKey = header.kid ? keys.find((k) => k.kid === header.kid) : keys[0];
 

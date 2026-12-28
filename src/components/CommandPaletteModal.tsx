@@ -252,7 +252,7 @@ export function CommandPaletteModal({
                 No matching notes for <span className="font-mono text-[var(--text-primary)]">{query}</span>
               </div>
             ) : (
-              <div className="space-y-1">
+              <div role="listbox" aria-label="Search results" className="space-y-1">
                 <div className="px-2 py-1 text-[10px] font-semibold tracking-wider text-[var(--text-muted)] uppercase">
                   Search Results ({results.length})
                 </div>
@@ -260,6 +260,8 @@ export function CommandPaletteModal({
                   <button
                     key={item.note_id}
                     type="button"
+                    role="option"
+                    aria-selected={idx === activeIndex}
                     onClick={() => {
                       onSelectNote(item.note_id);
                       onClose();
@@ -299,7 +301,7 @@ export function CommandPaletteModal({
               </div>
             )
           ) : (
-            <div className="space-y-1">
+            <div role="listbox" aria-label="Quick commands" className="space-y-1">
               <div className="px-2 py-1 text-[10px] font-semibold tracking-wider text-[var(--text-muted)] uppercase">
                 Quick Commands
               </div>
@@ -309,6 +311,8 @@ export function CommandPaletteModal({
                   <button
                     key={act.id}
                     type="button"
+                    role="option"
+                    aria-selected={idx === activeIndex}
                     onClick={act.run}
                     onMouseEnter={() => setActiveIndex(idx)}
                     className={`flex w-full items-center justify-between rounded-xl px-3 py-2.5 text-left transition-colors ${

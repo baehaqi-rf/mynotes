@@ -977,30 +977,42 @@ export function Sidebar({
           <button
             type="button"
             onClick={onManualSync}
-            title="Sync now with Cloudflare D1"
-            className="inline-flex items-center gap-1.5 text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+            title={
+              syncState.status === 'error' && syncState.errorMessage
+                ? `Sync error: ${syncState.errorMessage} (click to retry)`
+                : 'Sync now with Cloudflare D1'
+            }
+            className="inline-flex min-w-0 items-center gap-1.5 text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
           >
             {syncState.status === 'syncing' ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" />
+              <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--accent)]" />
             ) : syncState.status === 'offline' ? (
-              <CloudOff className="h-3.5 w-3.5 text-amber-500" />
+              <CloudOff className="h-3.5 w-3.5 shrink-0 text-amber-500" />
+            ) : syncState.status === 'error' ? (
+              <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-red-500" />
             ) : syncState.status === 'session_expired' || syncState.status === 'conflict' ? (
-              <ShieldAlert className="h-3.5 w-3.5 text-amber-500" />
+              <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-amber-500" />
             ) : (
-              <Cloud className="h-3.5 w-3.5 text-emerald-500" />
+              <Cloud className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
             )}
-            <span className="truncate font-medium">
+            <span
+              className={`truncate font-medium ${
+                syncState.status === 'error' ? 'text-red-500' : ''
+              }`}
+            >
               {syncState.status === 'syncing'
                 ? 'Syncing…'
                 : syncState.status === 'offline'
                   ? `Offline (${syncState.pendingCount} queued)`
-                  : syncState.status === 'session_expired'
-                    ? 'Session expired'
-                    : syncState.status === 'conflict'
-                      ? 'Conflict pending'
-                      : syncState.pendingCount > 0
-                        ? `Saving (${syncState.pendingCount})…`
-                        : 'Synced'}
+                  : syncState.status === 'error'
+                    ? `Sync failed${syncState.pendingCount > 0 ? ` (${syncState.pendingCount})` : ''}`
+                    : syncState.status === 'session_expired'
+                      ? 'Session expired'
+                      : syncState.status === 'conflict'
+                        ? 'Conflict pending'
+                        : syncState.pendingCount > 0
+                          ? `Saving (${syncState.pendingCount})…`
+                          : 'Synced'}
             </span>
           </button>
 
@@ -1013,6 +1025,15 @@ export function Sidebar({
             <RefreshCw className="h-3 w-3" />
           </button>
         </div>
+        {syncState.status === 'error' && syncState.errorMessage && (
+          <p
+            role="alert"
+            className="mb-2 truncate rounded bg-red-500/10 px-2 py-1 text-[10px] font-medium text-red-500"
+            title={syncState.errorMessage}
+          >
+            {syncState.errorMessage}
+          </p>
+        )}
 
         <div className="flex items-center justify-between gap-1">
           <button
