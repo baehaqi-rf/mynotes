@@ -8,8 +8,7 @@ import {
   SUPPORTED_LANGUAGES,
   detectCodeLanguage,
   normalizeLanguage,
-  tokenizeCode,
-} from '@/editor/shikiHighlighter';
+} from '@/editor/supportedLanguages';
 
 const shikiPluginKey = new PluginKey<DecorationSet>('shiki-code-highlight');
 
@@ -55,6 +54,7 @@ function createShikiProseMirrorPlugin() {
       };
 
       const runHighlight = async () => {
+        if (editorView.isDestroyed) return;
         const gen = ++activeGeneration;
         const doc = editorView.state.doc;
         const tasks: CodeBlockTask[] = [];
@@ -77,10 +77,13 @@ function createShikiProseMirrorPlugin() {
           return;
         }
 
+        const { tokenizeCode } = await import('@/editor/shikiHighlighter');
+        if (gen !== activeGeneration || editorView.isDestroyed) return;
+
         const allDecorations: Decoration[] = [];
         for (const task of tasks) {
           const spans = await tokenizeCode(task.text, task.language);
-          if (gen !== activeGeneration) return;
+          if (gen !== activeGeneration || editorView.isDestroyed) return;
           const contentStart = task.pos + 1;
           for (const span of spans) {
             allDecorations.push(
@@ -92,7 +95,7 @@ function createShikiProseMirrorPlugin() {
           }
         }
 
-        if (gen !== activeGeneration) return;
+        if (gen !== activeGeneration || editorView.isDestroyed) return;
         const latestDoc = editorView.state.doc;
         // Validate decoration bounds against latest doc
         const safeDecorations = allDecorations.filter(

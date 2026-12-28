@@ -134,4 +134,188 @@ describe('src/sync/apiClient', () => {
       apiClient.updateNote('note-1', { title: 'huge.txt', content_md: 'x', version: 1 }),
     ).rejects.toSatisfy((err: unknown) => err instanceof ApiError && err.status === 413);
   });
+
+  it('throws SessionExpiredError when a 200 response returns HTML and /api/health is expired/non-JSON', async () => {
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === '/api/health') {
+        return new Response('<html><body>Cloudflare Access Login</body></html>', {
+          status: 200,
+          headers: { 'Content-Type': 'text/html' },
+        });
+      }
+      return new Response('<html><body>Intercepted Login Page</body></html>', {
+        status: 200,
+        headers: { 'Content-Type': 'text/html; charset=utf-8' },
+      });
+    }) as typeof fetch;
+
+    await expect(apiClient.getWorkspace()).rejects.toBeInstanceOf(SessionExpiredError);
+  });
+
+  it('throws descriptive ApiError (NOT SessionExpiredError) when a 200 response returns non-JSON HTML while /api/health is 200 JSON OK', async () => {
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === '/api/health') {
+        return new Response(
+          JSON.stringify({ ok: true, user_email: 'owner@example.com', timestamp: Date.now() }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response('<html><body>Proxy Warning</body></html>', {
+        status: 200,
+        headers: { 'Content-Type': 'text/html' },
+      });
+    }) as typeof fetch;
+
+    await expect(apiClient.getWorkspace()).rejects.toSatisfy((err: unknown) => {
+      return (
+        err instanceof ApiError &&
+        !(err instanceof SessionExpiredError) &&
+        err.status === 200 &&
+        /non-JSON/i.test(err.message)
+      );
+    });
+  });
+
+  it('throws ApiError(409) instead of SyntaxError when a 409 response is non-JSON', async () => {
+    globalThis.fetch = vi.fn(async () => {
+      return new Response('<html><body>Conflict</body></html>', {
+        status: 409,
+        headers: { 'Content-Type': 'text/html' },
+      });
+    }) as typeof fetch;
+
+    await expect(
+      apiClient.updateNote('note-1', { title: 'a', content_md: 'b', version: 1 }),
+    ).rejects.toSatisfy((err: unknown) => err instanceof ApiError && err.status === 409);
+  });
+
+  it('attaches a default AbortSignal timeout and respects caller-supplied signal on getNoteLinks', async () => {
+    const signals: Array<AbortSignal | null | undefined> = [];
+    globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      signals.push(init?.signal);
+      return new Response(
+        JSON.stringify({
+          note_id: 'note-1',
+          backlinks: [],
+          outgoing: [],
+          unlinked_mentions: [],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }) as typeof fetch;
+
+    await apiClient.getNoteLinks('note-1');
+    expect(signals[0]).toBeInstanceOf(AbortSignal);
+    expect(signals[0]?.aborted).toBe(false);
+
+    const callerController = new AbortController();
+    callerController.abort(new Error('cancelled'));
+    await apiClient.getNoteLinks('note-1', callerController.signal);
+    expect(signals[1]).toBeInstanceOf(AbortSignal);
+    expect(signals[1]?.aborted).toBe(true);
+  });
+
+  it('sets Content-Type: application/json on bodyless DELETE requests for CSRF middleware compatibility', async () => {
+    const capturedHeaders: Array<Record<string, string>> = [];
+    globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      capturedHeaders.push((init?.headers ?? {}) as Record<string, string>);
+      return new Response(JSON.stringify({ deleted: true, id: 'x' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }) as typeof fetch;
+
+    await apiClient.deleteNote('note-1', true);
+    await apiClient.deleteFolder('folder-1', false);
+
+    expect(capturedHeaders[0]['Content-Type']).toBe('application/json');
+    expect(capturedHeaders[1]['Content-Type']).toBe('application/json');
+  });
+
+  it('returns propagated_count from updateNote, optional folder from openOrCreateDailyNote, and calls POST /api/graph/reindex', async () => {
+    const captured: Array<{ url: string; method: string; contentType?: string }> = [];
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      captured.push({ url, method: init?.method ?? 'GET', contentType: headers['Content-Type'] });
+
+      if (url.endsWith('/update')) {
+        return new Response(
+          JSON.stringify({
+            id: 'note-rename',
+            folder_id: null,
+            title: 'Renamed Title',
+            content_json: '{}',
+            content_md: 'body',
+            tags: [],
+            is_pinned: false,
+            version: 3,
+            sync_seq: 12,
+            created_at: 1,
+            updated_at: 2,
+            deleted_at: null,
+            propagated_count: 2,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+
+      if (url === '/api/daily-note') {
+        return new Response(
+          JSON.stringify({
+            note: {
+              id: 'daily-1',
+              folder_id: 'folder-daily',
+              title: '2026-12-28',
+              content_json: '{}',
+              content_md: '# 2026-12-28',
+              tags: ['daily-note'],
+              is_pinned: false,
+              version: 1,
+              sync_seq: 13,
+              created_at: 1,
+              updated_at: 1,
+              deleted_at: null,
+            },
+            created: true,
+            date: '2026-12-28',
+            folder_id: 'folder-daily',
+            folder: {
+              id: 'folder-daily',
+              name: 'Daily Notes',
+              parent_id: null,
+              sort_order: 4,
+              sync_seq: 12,
+              created_at: 1,
+              updated_at: 1,
+              deleted_at: null,
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+
+      return new Response(JSON.stringify({ ok: true, indexed: 5 }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }) as typeof fetch;
+
+    const updated = await apiClient.updateNote('note-rename', {
+      title: 'Renamed Title',
+      version: 2,
+    });
+    expect(updated.propagated_count).toBe(2);
+
+    const daily = await apiClient.openOrCreateDailyNote('2026-12-28');
+    expect(daily.created).toBe(true);
+    expect(daily.folder?.id).toBe('folder-daily');
+    expect(daily.folder?.name).toBe('Daily Notes');
+
+    const reindex = await apiClient.reindexGraph();
+    expect(reindex.ok).toBe(true);
+    expect(captured.some((c) => c.url === '/api/graph/reindex' && c.method === 'POST')).toBe(true);
+  });
 });

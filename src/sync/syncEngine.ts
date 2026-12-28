@@ -55,6 +55,7 @@ class SyncEngine {
   private isFlushing = false;
   private isPulling = false;
   private started = false;
+  private inFlightCreateIds = new Set<string>();
   private unsubBroadcast: (() => void) | null = null;
 
   subscribe(listener: (state: SyncStateSnapshot) => void): () => void {
@@ -107,8 +108,12 @@ class SyncEngine {
         void this.refreshPendingCount();
         this.setState({
           lastSyncedAt: Date.now(),
-          status: navigator.onLine ? 'idle' : 'offline',
-          errorMessage: null,
+          status: this.state.conflict
+            ? 'conflict'
+            : navigator.onLine
+              ? 'idle'
+              : 'offline',
+          errorMessage: this.state.conflict ? this.state.errorMessage : null,
         });
         void getLastSyncSeq().then((localSeq) => {
           if (msg.latestSeq > localSeq && navigator.onLine) {
@@ -328,57 +333,104 @@ class SyncEngine {
 
   // --- Local-First Mutations (0ms write to IndexedDB + Outbox Queue) ---
 
+  private async nextOutboxTimestamp(existingCreatedAt?: number): Promise<number> {
+    const now = Date.now();
+    const latest = await db.outbox.orderBy('created_at').last();
+    const maxSeen = Math.max(existingCreatedAt ?? 0, latest?.created_at ?? 0);
+    return Math.max(now, maxSeen + 1);
+  }
+
+  private async upsertNoteOutboxInTx(note: LocalNote, operation: 'create' | 'update') {
+    const existingOutbox = await db.outbox
+      .where('entity_id')
+      .equals(note.id)
+      .filter(
+        (item) =>
+          item.entity_type === 'note' &&
+          item.operation !== 'delete' &&
+          item.operation !== 'hard_delete',
+      )
+      .first();
+
+    const payload: Record<string, unknown> = {
+      id: note.id,
+      folder_id: note.folder_id,
+      title: note.title,
+      tags: note.tags,
+      is_pinned: note.is_pinned,
+      version: note.version,
+    };
+    if (operation === 'create' || note.is_content_loaded) {
+      payload.content_json = note.content_json;
+      payload.content_md = note.content_md;
+    }
+
+    const createdAt = await this.nextOutboxTimestamp(existingOutbox?.created_at);
+    if (existingOutbox && existingOutbox.id !== undefined) {
+      await db.outbox.update(existingOutbox.id, {
+        // Preserve 'create' if the note hasn't been created on the server yet
+        operation: existingOutbox.operation === 'create' ? 'create' : operation,
+        payload: {
+          ...existingOutbox.payload,
+          ...payload,
+        },
+        created_at: createdAt,
+      });
+    } else {
+      await db.outbox.add({
+        entity_type: 'note',
+        entity_id: note.id,
+        operation,
+        payload,
+        created_at: createdAt,
+      });
+    }
+  }
+
   async saveNoteLocal(note: LocalNote, operation: 'create' | 'update') {
     await db.transaction('rw', [db.notes, db.outbox], async () => {
       await db.notes.put(note);
-      const existingOutbox = await db.outbox
-        .where('entity_id')
-        .equals(note.id)
-        .filter(
-          (item) =>
-            item.entity_type === 'note' &&
-            item.operation !== 'delete' &&
-            item.operation !== 'hard_delete',
-        )
-        .first();
-
-      const payload: Record<string, unknown> = {
-        id: note.id,
-        folder_id: note.folder_id,
-        title: note.title,
-        tags: note.tags,
-        is_pinned: note.is_pinned,
-        version: note.version,
-      };
-      if (operation === 'create' || note.is_content_loaded) {
-        payload.content_json = note.content_json;
-        payload.content_md = note.content_md;
-      }
-
-      if (existingOutbox && existingOutbox.id !== undefined) {
-        await db.outbox.update(existingOutbox.id, {
-          // Preserve 'create' if the note hasn't been created on the server yet
-          operation: existingOutbox.operation === 'create' ? 'create' : operation,
-          payload: {
-            ...existingOutbox.payload,
-            ...payload,
-          },
-          created_at: Date.now(),
-        });
-      } else {
-        await db.outbox.add({
-          entity_type: 'note',
-          entity_id: note.id,
-          operation,
-          payload,
-          created_at: Date.now(),
-        });
-      }
+      await this.upsertNoteOutboxInTx(note, operation);
     });
 
     broadcastSyncEvent({ type: 'note_changed', noteId: note.id });
     await this.refreshPendingCount();
     this.schedulePush();
+  }
+
+  async patchNoteLocal(
+    noteId: string,
+    patch: {
+      title?: string;
+      content_json?: string;
+      content_md?: string;
+      tags?: string[];
+      folder_id?: string | null;
+      is_pinned?: boolean;
+    },
+  ): Promise<LocalNote | undefined> {
+    let updated: LocalNote | undefined;
+    await db.transaction('rw', [db.notes, db.outbox], async () => {
+      const current = await db.notes.get(noteId);
+      if (!current) return;
+
+      const contentChanged =
+        patch.content_json !== undefined || patch.content_md !== undefined;
+      updated = {
+        ...current,
+        ...patch,
+        updated_at: Date.now(),
+        is_content_loaded: contentChanged ? true : current.is_content_loaded,
+      };
+      await db.notes.put(updated);
+      await this.upsertNoteOutboxInTx(updated, 'update');
+    });
+
+    if (!updated) return undefined;
+    broadcastSyncEvent({ type: 'note_changed', noteId });
+    await this.refreshPendingCount();
+    this.schedulePush();
+    return updated;
   }
 
   async deleteNoteLocal(noteId: string, hard = false) {
@@ -401,19 +453,21 @@ class SyncEngine {
         .filter((item) => item.entity_type === 'note')
         .toArray();
 
-      const wasOnlyLocalCreate = existing.some((i) => i.operation === 'create');
+      const wasOnlyLocalCreate =
+        existing.some((i) => i.operation === 'create') && !this.inFlightCreateIds.has(noteId);
       for (const item of existing) {
         if (item.id !== undefined) await db.outbox.delete(item.id);
       }
 
-      // If note was never created on the server and is being deleted, no server call needed
+      // If note was never created on the server (and no create is in flight), no server call needed
       if (!wasOnlyLocalCreate) {
+        const createdAt = await this.nextOutboxTimestamp();
         await db.outbox.add({
           entity_type: 'note',
           entity_id: noteId,
           operation: hard ? 'hard_delete' : 'delete',
           payload: { id: noteId },
-          created_at: now,
+          created_at: createdAt,
         });
       }
     });
@@ -424,15 +478,30 @@ class SyncEngine {
   }
 
   async restoreNoteLocal(noteId: string) {
-    const existing = await db.notes.get(noteId);
-    if (!existing) return;
-    const restored: LocalNote = {
-      ...existing,
-      deleted_at: null,
-      updated_at: Date.now(),
-    };
+    let didRestore = false;
     await db.transaction('rw', [db.notes, db.outbox], async () => {
+      const existing = await db.notes.get(noteId);
+      if (!existing) return;
+      didRestore = true;
+
+      const restored: LocalNote = {
+        ...existing,
+        deleted_at: null,
+        updated_at: Date.now(),
+      };
       await db.notes.put(restored);
+
+      // Collapse prior outbox entries for this note so stale delete/update ops don't replay
+      const prior = await db.outbox
+        .where('entity_id')
+        .equals(noteId)
+        .filter((item) => item.entity_type === 'note')
+        .toArray();
+      for (const item of prior) {
+        if (item.id !== undefined) await db.outbox.delete(item.id);
+      }
+
+      const createdAt = await this.nextOutboxTimestamp();
       await db.outbox.add({
         entity_type: 'note',
         entity_id: noteId,
@@ -441,9 +510,11 @@ class SyncEngine {
           restore: true,
           version: existing.version,
         },
-        created_at: Date.now(),
+        created_at: createdAt,
       });
     });
+
+    if (!didRestore) return;
     broadcastSyncEvent({ type: 'note_changed', noteId });
     await this.refreshPendingCount();
     void this.flushOutbox();
@@ -465,11 +536,12 @@ class SyncEngine {
         sort_order: folder.sort_order,
       };
 
+      const createdAt = await this.nextOutboxTimestamp(existingOutbox?.created_at);
       if (existingOutbox && existingOutbox.id !== undefined) {
         await db.outbox.update(existingOutbox.id, {
           operation: existingOutbox.operation === 'create' ? 'create' : operation,
           payload,
-          created_at: Date.now(),
+          created_at: createdAt,
         });
       } else {
         await db.outbox.add({
@@ -477,7 +549,7 @@ class SyncEngine {
           entity_id: folder.id,
           operation,
           payload,
-          created_at: Date.now(),
+          created_at: createdAt,
         });
       }
     });
@@ -532,12 +604,13 @@ class SyncEngine {
       }
 
       if (!wasOnlyLocalCreate) {
+        const createdAt = await this.nextOutboxTimestamp();
         await db.outbox.add({
           entity_type: 'folder',
           entity_id: folderId,
           operation: 'delete',
           payload: { id: folderId },
-          created_at: now,
+          created_at: createdAt,
         });
       }
     });
@@ -550,9 +623,15 @@ class SyncEngine {
   /**
    * Flush offline image blobs to R2 and replace `pending-blob://<id>` references inside notes.
    * Ensures an update outbox entry exists so the server receives the final R2 URL.
+   * Skips blobs whose parent note still has a pending `create` in outbox and isolates ApiError per blob.
    */
-  private async flushPendingBlobs(): Promise<void> {
+  private async flushPendingBlobs(): Promise<{
+    hadFatalError: boolean;
+    firstError: string | null;
+  }> {
+    let firstError: string | null = null;
     const blobs = await db.pending_blobs.orderBy('created_at').toArray();
+
     for (const item of blobs) {
       const noteExists = await db.notes.get(item.note_id);
       if (!noteExists) {
@@ -560,63 +639,91 @@ class SyncEngine {
         continue;
       }
 
-      const uploaded = await apiClient.uploadAttachment(item.note_id, item.blob, item.file_name);
-      const placeholder = `pending-blob://${item.id}`;
+      const pendingCreate = await db.outbox
+        .where('entity_id')
+        .equals(item.note_id)
+        .filter((o) => o.entity_type === 'note' && o.operation === 'create')
+        .first();
+      if (pendingCreate) {
+        continue;
+      }
 
-      await db.transaction('rw', [db.notes, db.outbox, db.pending_blobs], async () => {
-        const note = await db.notes.get(item.note_id);
-        if (note) {
-          const nextJson = note.content_json.split(placeholder).join(uploaded.url);
-          const nextMd = note.content_md.split(placeholder).join(uploaded.url);
-          if (nextJson !== note.content_json || nextMd !== note.content_md) {
-            const now = Date.now();
-            await db.notes.update(note.id, {
-              content_json: nextJson,
-              content_md: nextMd,
-              updated_at: now,
-            });
-            const outboxItem = await db.outbox
-              .where('entity_id')
-              .equals(note.id)
-              .filter(
-                (o) =>
-                  o.entity_type === 'note' &&
-                  o.operation !== 'delete' &&
-                  o.operation !== 'hard_delete',
-              )
-              .first();
-            if (outboxItem && outboxItem.id !== undefined) {
-              await db.outbox.update(outboxItem.id, {
-                payload: {
-                  ...outboxItem.payload,
-                  content_json: nextJson,
-                  content_md: nextMd,
-                },
-                created_at: now,
+      try {
+        const uploaded = await apiClient.uploadAttachment(item.note_id, item.blob, item.file_name);
+        const placeholder = `pending-blob://${item.id}`;
+
+        await db.transaction('rw', [db.notes, db.outbox, db.pending_blobs], async () => {
+          const note = await db.notes.get(item.note_id);
+          if (note) {
+            const nextJson = note.content_json.split(placeholder).join(uploaded.url);
+            const nextMd = note.content_md.split(placeholder).join(uploaded.url);
+            if (nextJson !== note.content_json || nextMd !== note.content_md) {
+              const now = Date.now();
+              await db.notes.update(note.id, {
+                content_json: nextJson,
+                content_md: nextMd,
+                updated_at: now,
               });
-            } else {
-              await db.outbox.add({
-                entity_type: 'note',
-                entity_id: note.id,
-                operation: 'update',
-                payload: {
-                  id: note.id,
-                  folder_id: note.folder_id,
-                  title: note.title,
-                  content_json: nextJson,
-                  content_md: nextMd,
-                  tags: note.tags,
-                  is_pinned: note.is_pinned,
-                  version: note.version,
-                },
-                created_at: now,
-              });
+              const outboxItem = await db.outbox
+                .where('entity_id')
+                .equals(note.id)
+                .filter(
+                  (o) =>
+                    o.entity_type === 'note' &&
+                    o.operation !== 'delete' &&
+                    o.operation !== 'hard_delete',
+                )
+                .first();
+              const createdAt = await this.nextOutboxTimestamp(outboxItem?.created_at);
+              if (outboxItem && outboxItem.id !== undefined) {
+                await db.outbox.update(outboxItem.id, {
+                  payload: {
+                    ...outboxItem.payload,
+                    content_json: nextJson,
+                    content_md: nextMd,
+                  },
+                  created_at: createdAt,
+                });
+              } else {
+                await db.outbox.add({
+                  entity_type: 'note',
+                  entity_id: note.id,
+                  operation: 'update',
+                  payload: {
+                    id: note.id,
+                    folder_id: note.folder_id,
+                    title: note.title,
+                    content_json: nextJson,
+                    content_md: nextMd,
+                    tags: note.tags,
+                    is_pinned: note.is_pinned,
+                    version: note.version,
+                  },
+                  created_at: createdAt,
+                });
+              }
             }
           }
+          await db.pending_blobs.delete(item.id);
+        });
+      } catch (err) {
+        if (err instanceof SessionExpiredError) {
+          this.handleSyncError(err);
+          return { hadFatalError: true, firstError: err.message };
         }
-        await db.pending_blobs.delete(item.id);
-      });
+        if (err instanceof ApiError) {
+          firstError ??= err.message;
+          continue;
+        }
+        this.handleSyncError(err);
+        return {
+          hadFatalError: true,
+          firstError: err instanceof Error ? err.message : 'Network error',
+        };
+      }
     }
+
+    return { hadFatalError: false, firstError };
   }
 
   /**
@@ -649,11 +756,15 @@ class SyncEngine {
     return true;
   }
 
-  private async processOutboxBatch(
-    items: OutboxItem[],
-  ): Promise<{ hadFatalError: boolean; firstError: string | null; needsFollowUp: boolean }> {
+  private async processOutboxBatch(items: OutboxItem[]): Promise<{
+    hadFatalError: boolean;
+    firstError: string | null;
+    needsFollowUp: boolean;
+    needsPull: boolean;
+  }> {
     let firstError: string | null = null;
     let needsFollowUp = false;
+    let needsPull = false;
 
     for (const item of items) {
       try {
@@ -661,14 +772,16 @@ class SyncEngine {
         if (item.entity_type === 'folder') {
           await this.pushFolderOutboxItem(item);
         } else {
-          syncedVersion = await this.pushNoteOutboxItem(item);
+          const pushRes = await this.pushNoteOutboxItem(item);
+          syncedVersion = pushRes.syncedVersion;
+          if (pushRes.needsPull) needsPull = true;
         }
         const followUp = await this.finalizeOutboxItem(item, syncedVersion);
         if (followUp) needsFollowUp = true;
       } catch (err) {
         if (err instanceof SessionExpiredError) {
           this.handleSyncError(err);
-          return { hadFatalError: true, firstError: err.message, needsFollowUp };
+          return { hadFatalError: true, firstError: err.message, needsFollowUp, needsPull };
         }
         if (err instanceof ConflictError) {
           // Conflict modal state is set in pushNoteOutboxItem; continue syncing unrelated items
@@ -686,11 +799,12 @@ class SyncEngine {
           hadFatalError: true,
           firstError: err instanceof Error ? err.message : 'Network error',
           needsFollowUp,
+          needsPull,
         };
       }
     }
 
-    return { hadFatalError: false, firstError, needsFollowUp };
+    return { hadFatalError: false, firstError, needsFollowUp, needsPull };
   }
 
   async flushOutbox(): Promise<void> {
@@ -707,7 +821,9 @@ class SyncEngine {
     this.setState({ status: 'syncing', errorMessage: null });
 
     let needsFollowUp = false;
+    let needsPull = false;
     let firstError: string | null = null;
+    let hadFatalError = false;
 
     try {
       // Phase 1: Push folder creates/updates & note creates FIRST so D1 foreign keys exist
@@ -718,23 +834,44 @@ class SyncEngine {
           (i.entity_type === 'folder' && i.operation !== 'delete') ||
           (i.entity_type === 'note' && i.operation === 'create'),
       );
+      const attemptedPhase1Ids = new Set<number>();
+      for (const item of createPhase) {
+        if (item.id !== undefined) attemptedPhase1Ids.add(item.id);
+      }
+
       if (createPhase.length > 0) {
         const res1 = await this.processOutboxBatch(createPhase);
         needsFollowUp = needsFollowUp || res1.needsFollowUp;
+        needsPull = needsPull || res1.needsPull;
         firstError ??= res1.firstError;
-        if (res1.hadFatalError) return;
+        if (res1.hadFatalError) {
+          hadFatalError = true;
+          return;
+        }
       }
 
       // Phase 2: Upload offline pending image blobs (now safe against D1 attachments.note_id FK)
-      await this.flushPendingBlobs();
+      const blobRes = await this.flushPendingBlobs();
+      firstError ??= blobRes.firstError;
+      if (blobRes.hadFatalError) {
+        hadFatalError = true;
+        return;
+      }
 
-      // Phase 3: Push remaining note updates, deletes, and folder deletes (including URL swaps from Phase 2)
-      const remainingItems = await db.outbox.orderBy('id').toArray();
+      // Phase 3: Push remaining note updates, deletes, and folder deletes (including URL swaps from Phase 2),
+      // excluding items already attempted in Phase 1 so failures are not sent twice in one flush.
+      const remainingItems = (await db.outbox.orderBy('id').toArray()).filter(
+        (i) => i.id === undefined || !attemptedPhase1Ids.has(i.id),
+      );
       if (remainingItems.length > 0) {
         const res2 = await this.processOutboxBatch(remainingItems);
         needsFollowUp = needsFollowUp || res2.needsFollowUp;
+        needsPull = needsPull || res2.needsPull;
         firstError ??= res2.firstError;
-        if (res2.hadFatalError) return;
+        if (res2.hadFatalError) {
+          hadFatalError = true;
+          return;
+        }
       }
 
       await this.refreshPendingCount();
@@ -748,13 +885,31 @@ class SyncEngine {
         broadcastSyncEvent({ type: 'sync_completed', latestSeq: seq });
       }
     } catch (err) {
+      hadFatalError = true;
       this.handleSyncError(err);
     } finally {
       this.isFlushing = false;
       await this.refreshPendingCount();
-      if (needsFollowUp && navigator.onLine && this.getSnapshot().status !== 'session_expired') {
-        this.schedulePush();
+    }
+
+    // If a note rename propagated wikilink updates to other notes on the server,
+    // pull the delta immediately so local Dexie gets the updated [[New Title]] and bumped versions.
+    if (
+      !hadFatalError &&
+      needsPull &&
+      navigator.onLine &&
+      !this.state.conflict &&
+      this.getSnapshot().status !== 'session_expired'
+    ) {
+      const preservedError = this.state.status === 'error' ? this.state.errorMessage : null;
+      await this.pullDelta();
+      if (preservedError && this.state.status === 'idle') {
+        this.setState({ status: 'error', errorMessage: preservedError });
       }
+    }
+
+    if (needsFollowUp && navigator.onLine && this.getSnapshot().status !== 'session_expired') {
+      this.schedulePush();
     }
   }
 
@@ -787,38 +942,51 @@ class SyncEngine {
     entity_id: string;
     operation: string;
     payload: Record<string, unknown>;
-  }): Promise<number | undefined> {
+  }): Promise<{ syncedVersion?: number; needsPull?: boolean }> {
     if (item.operation === 'create') {
-      const created = await apiClient.createNote(
-        item.payload as {
-          id: string;
-          folder_id: string | null;
-          title: string;
-          content_json: string;
-          content_md: string;
-          tags: string[];
-          is_pinned: boolean;
-        },
-      );
-      await db.notes.update(created.id, {
-        version: created.version,
-        sync_seq: created.sync_seq,
-        updated_at: created.updated_at,
-        created_at: created.created_at,
-      });
-      return created.version;
+      this.inFlightCreateIds.add(item.entity_id);
+      try {
+        const created = await apiClient.createNote(
+          item.payload as {
+            id: string;
+            folder_id: string | null;
+            title: string;
+            content_json: string;
+            content_md: string;
+            tags: string[];
+            is_pinned: boolean;
+          },
+        );
+        await db.notes.update(created.id, {
+          version: created.version,
+          sync_seq: created.sync_seq,
+          updated_at: created.updated_at,
+          created_at: created.created_at,
+        });
+        return { syncedVersion: created.version };
+      } finally {
+        this.inFlightCreateIds.delete(item.entity_id);
+      }
     }
 
     if (item.operation === 'update') {
       try {
         const updated = await apiClient.updateNote(item.entity_id, item.payload);
+        const currentLocal = await db.notes.get(updated.id);
+        const preserveLocalDelete =
+          Boolean(currentLocal && currentLocal.deleted_at !== null) &&
+          updated.deleted_at === null &&
+          !item.payload.restore;
         await db.notes.update(updated.id, {
           version: updated.version,
           sync_seq: updated.sync_seq,
           updated_at: updated.updated_at,
-          deleted_at: updated.deleted_at,
+          ...(preserveLocalDelete ? {} : { deleted_at: updated.deleted_at }),
         });
-        return updated.version;
+        return {
+          syncedVersion: updated.version,
+          needsPull: Boolean(updated.propagated_count && updated.propagated_count > 0),
+        };
       } catch (err) {
         if (err instanceof ConflictError) {
           const localNote = await db.notes.get(item.entity_id);
@@ -848,13 +1016,13 @@ class SyncEngine {
           updated_at: deleted.updated_at,
         });
       }
-      return undefined;
+      return {};
     }
 
     if (item.operation === 'hard_delete') {
       await apiClient.deleteNote(item.entity_id, true);
     }
-    return undefined;
+    return {};
   }
 
   /**
@@ -872,18 +1040,19 @@ class SyncEngine {
       let cursor = await getLastSyncSeq();
       let hasMore = true;
 
-      // Avoid clobbering notes currently queued in local outbox
-      const pendingOutboxNotes = new Set(
-        (await db.outbox.where('entity_type').equals('note').toArray()).map((o) => o.entity_id),
-      );
-      const pendingOutboxFolders = new Set(
-        (await db.outbox.where('entity_type').equals('folder').toArray()).map((o) => o.entity_id),
-      );
-
       while (hasMore) {
         const delta = await apiClient.syncDelta(cursor, 100);
 
-        await db.transaction('rw', [db.folders, db.notes, db.sync_meta], async () => {
+        await db.transaction('rw', [db.folders, db.notes, db.outbox, db.sync_meta], async () => {
+          // Read fresh outbox snapshot INSIDE the transaction so edits made during the fetch aren't clobbered
+          const outboxRows = await db.outbox.toArray();
+          const pendingOutboxNotes = new Set<string>();
+          const pendingOutboxFolders = new Set<string>();
+          for (const o of outboxRows) {
+            if (o.entity_type === 'note') pendingOutboxNotes.add(o.entity_id);
+            else if (o.entity_type === 'folder') pendingOutboxFolders.add(o.entity_id);
+          }
+
           for (const folder of delta.folders) {
             if (!pendingOutboxFolders.has(folder.id)) {
               await db.folders.put(folder);
@@ -940,15 +1109,18 @@ class SyncEngine {
       return serverNote.id;
     }
 
+    // Re-read the latest local draft so edits typed while the conflict modal was open are preserved
+    const latestLocal = (await db.notes.get(localNote.id)) ?? localNote;
+
     if (choice === 'local') {
       try {
-        const overwritten = await apiClient.updateNote(localNote.id, {
-          folder_id: localNote.folder_id,
-          title: localNote.title,
-          content_json: localNote.content_json,
-          content_md: localNote.content_md,
-          tags: localNote.tags,
-          is_pinned: localNote.is_pinned,
+        const overwritten = await apiClient.updateNote(latestLocal.id, {
+          folder_id: latestLocal.folder_id,
+          title: latestLocal.title,
+          content_json: latestLocal.content_json,
+          content_md: latestLocal.content_md,
+          tags: latestLocal.tags,
+          is_pinned: latestLocal.is_pinned,
           force: true,
         });
         await db.transaction('rw', [db.notes, db.outbox], async () => {
@@ -968,9 +1140,9 @@ class SyncEngine {
     // choice === 'both' (Conflict Copy)
     const copyId = crypto.randomUUID();
     const now = Date.now();
-    const copyTitle = `${localNote.title} (Conflict Copy)`;
+    const copyTitle = `${latestLocal.title} (Conflict Copy)`;
     const conflictCopy: LocalNote = {
-      ...localNote,
+      ...latestLocal,
       id: copyId,
       title: copyTitle,
       version: 1,
@@ -987,6 +1159,7 @@ class SyncEngine {
       if (outboxId !== undefined) await db.outbox.delete(outboxId);
       // Save local draft as brand-new Conflict Copy
       await db.notes.put(conflictCopy);
+      const createdAt = await this.nextOutboxTimestamp();
       await db.outbox.add({
         entity_type: 'note',
         entity_id: copyId,
@@ -1000,7 +1173,7 @@ class SyncEngine {
           tags: conflictCopy.tags,
           is_pinned: conflictCopy.is_pinned,
         },
-        created_at: now,
+        created_at: createdAt,
       });
     });
 

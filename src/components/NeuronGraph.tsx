@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { ExternalLink, FilePlus2, Folder, Maximize2, RotateCcw } from 'lucide-react';
-import type { GraphEdge, GraphNode } from '@shared/types';
+import type { GraphEdge, GraphNode, ParaCategory } from '@shared/types';
 import { PARA_COLORS } from '@shared/wikilinks';
 
 export interface NeuronGraphProps {
@@ -31,6 +31,49 @@ interface SimEdge {
   type: GraphEdge['type'];
   label?: string;
   phaseOffset: number;
+}
+
+const HALO_SPRITE_SIZE = 64;
+const PULSE_SPRITE_SIZE = 24;
+const MIN_SCALE = 0.32;
+const MAX_SCALE = 3.6;
+
+function createHaloSprites(): Record<ParaCategory, HTMLCanvasElement> {
+  const sprites = {} as Record<ParaCategory, HTMLCanvasElement>;
+  const half = HALO_SPRITE_SIZE / 2;
+
+  for (const key of Object.keys(PARA_COLORS) as ParaCategory[]) {
+    const canvas = document.createElement('canvas');
+    canvas.width = HALO_SPRITE_SIZE;
+    canvas.height = HALO_SPRITE_SIZE;
+    const ctx = canvas.getContext('2d');
+    if (ctx) {
+      const grad = ctx.createRadialGradient(half, half, half * 0.1, half, half, half);
+      grad.addColorStop(0, PARA_COLORS[key].glow);
+      grad.addColorStop(1, 'rgba(0,0,0,0)');
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, HALO_SPRITE_SIZE, HALO_SPRITE_SIZE);
+    }
+    sprites[key] = canvas;
+  }
+
+  return sprites;
+}
+
+function createPulseSprite(isDark: boolean): HTMLCanvasElement {
+  const canvas = document.createElement('canvas');
+  canvas.width = PULSE_SPRITE_SIZE;
+  canvas.height = PULSE_SPRITE_SIZE;
+  const ctx = canvas.getContext('2d');
+  if (ctx) {
+    const half = PULSE_SPRITE_SIZE / 2;
+    const grad = ctx.createRadialGradient(half, half, 1, half, half, half);
+    grad.addColorStop(0, isDark ? 'rgba(199, 210, 254, 0.95)' : 'rgba(79, 70, 229, 0.95)');
+    grad.addColorStop(1, 'rgba(99, 102, 241, 0)');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, PULSE_SPRITE_SIZE, PULSE_SPRITE_SIZE);
+  }
+  return canvas;
 }
 
 /**
@@ -125,14 +168,24 @@ export function NeuronGraph({
   const simNodesRef = useRef<SimNode[]>([]);
   const simEdgesRef = useRef<SimEdge[]>([]);
   const hoveredIdRef = useRef<string | null>(null);
-  const draggingNodeRef = useRef<SimNode | null>(null);
+  const selectedMobileNodeIdRef = useRef<string | null>(null);
+  const draggingNodeIdRef = useRef<string | null>(null);
   const isPanningRef = useRef(false);
   const lastPointerRef = useRef({ x: 0, y: 0 });
   const pointerDownPosRef = useRef({ x: 0, y: 0 });
-  const pinchDistRef = useRef<number | null>(null);
+  const activePointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
+  const pinchStateRef = useRef<{ dist: number; midX: number; midY: number } | null>(null);
+  const wasPinchingRef = useRef(false);
   const energyRef = useRef(1.0);
+  const coolingRef = useRef(1.0);
   const wakeRef = useRef<() => void>(() => {});
   const lastTapRef = useRef<{ id: string; time: number } | null>(null);
+  const reducedMotionRef = useRef(false);
+
+  // Refs synced cleanly without tearing down the canvas effect
+  const adjacencyRef = useRef<Map<string, Set<string>>>(new Map());
+  const activeNoteIdRef = useRef<string | null | undefined>(activeNoteId);
+  const isDarkRef = useRef(isDark);
 
   // Track theme changes cleanly
   useEffect(() => {
@@ -179,12 +232,13 @@ export function NeuronGraph({
           )
           .map((n) => n.id),
       );
-      // Include 1-hop neighbors of matched nodes for context
+      // Include strictly 1-hop neighbors without mutating matchedIds during iteration
+      const expandedIds = new Set(matchedIds);
       for (const e of edges) {
-        if (matchedIds.has(e.source)) matchedIds.add(e.target);
-        if (matchedIds.has(e.target)) matchedIds.add(e.source);
+        if (matchedIds.has(e.source)) expandedIds.add(e.target);
+        if (matchedIds.has(e.target)) expandedIds.add(e.source);
       }
-      baseNodes = baseNodes.filter((n) => matchedIds.has(n.id));
+      baseNodes = baseNodes.filter((n) => expandedIds.has(n.id));
     }
 
     const allEdges = buildDisplayEdges(baseNodes, edges, showImplicitClusters);
@@ -217,9 +271,18 @@ export function NeuronGraph({
     return { visibleNodes: baseNodes, displayEdges: allEdges, adjacency: adj };
   }, [nodes, edges, activeNoteId, mode, showImplicitClusters, showOrphans, searchQuery]);
 
-  // Initialize simulation nodes & edges while preserving existing positions for smoothness
+  // Lightweight sync for refs used by the persistent canvas effect
+  useEffect(() => {
+    adjacencyRef.current = adjacency;
+    activeNoteIdRef.current = activeNoteId;
+    isDarkRef.current = isDark;
+    wakeRef.current();
+  }, [adjacency, activeNoteId, isDark]);
+
+  // Initialize simulation nodes & edges in place so active drags never lose identity
   useEffect(() => {
     const prevById = new Map(simNodesRef.current.map((s) => [s.data.id, s]));
+    const visibleById = new Map(visibleNodes.map((n) => [n.id, n]));
     const count = Math.max(visibleNodes.length, 1);
     const spread = mode === 'local' ? 88 : Math.min(240, 80 + Math.sqrt(count) * 32);
 
@@ -231,11 +294,9 @@ export function NeuronGraph({
         : Math.min(15, 6 + Math.sqrt(Math.max(n.link_count, 0)) * 2.4 + (isCenter ? 2 : 0));
 
       if (existing) {
-        return {
-          ...existing,
-          data: n,
-          radius,
-        };
+        existing.data = n;
+        existing.radius = radius;
+        return existing;
       }
 
       const angle = (idx / count) * Math.PI * 2;
@@ -268,17 +329,45 @@ export function NeuronGraph({
 
     simNodesRef.current = nextSimNodes;
     simEdgesRef.current = nextSimEdges;
+
+    // Clear stale drag/hover/selection references if removed from visibleNodes
+    if (draggingNodeIdRef.current && !visibleById.has(draggingNodeIdRef.current)) {
+      draggingNodeIdRef.current = null;
+    }
+    if (hoveredIdRef.current && !visibleById.has(hoveredIdRef.current)) {
+      hoveredIdRef.current = null;
+      setHoveredNode(null);
+    } else if (hoveredIdRef.current) {
+      const updated = visibleById.get(hoveredIdRef.current) ?? null;
+      if (updated) {
+        setHoveredNode((prev) => (prev && prev.id === updated.id && prev !== updated ? updated : prev));
+      }
+    }
+    if (selectedMobileNodeIdRef.current && !visibleById.has(selectedMobileNodeIdRef.current)) {
+      selectedMobileNodeIdRef.current = null;
+      setSelectedMobileNode(null);
+    } else if (selectedMobileNodeIdRef.current) {
+      const updated = visibleById.get(selectedMobileNodeIdRef.current) ?? null;
+      if (updated) {
+        setSelectedMobileNode((prev) =>
+          prev && prev.id === updated.id && prev !== updated ? updated : prev,
+        );
+      }
+    }
+
     energyRef.current = 1.0;
+    coolingRef.current = 1.0;
     wakeRef.current();
   }, [visibleNodes, displayEdges, activeNoteId, mode]);
 
   const resetCamera = () => {
     transformRef.current = { x: 0, y: 0, scale: 1 };
     energyRef.current = Math.max(energyRef.current, 0.25);
+    coolingRef.current = 1.0;
     wakeRef.current();
   };
 
-  // Main High-DPI Canvas 2D simulation + rendering loop with Auto-Sleep physics
+  // Main High-DPI Canvas 2D simulation + rendering loop (depends ONLY on [mode] to avoid flicker/teardown)
   useEffect(() => {
     const canvas = canvasRef.current;
     const container = containerRef.current;
@@ -287,11 +376,63 @@ export function NeuronGraph({
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
+    // Pre-rendered sprite caches (zero createRadialGradient calls during frame draws)
+    const haloSprites = createHaloSprites();
+    const pulseSpriteDark = createPulseSprite(true);
+    const pulseSpriteLight = createPulseSprite(false);
+
+    // Offscreen background cache (rebuilt only on resize or theme change)
+    const bgCanvas = document.createElement('canvas');
+    const bgCtx = bgCanvas.getContext('2d');
+    let cachedBgDark: boolean | null = null;
+
     let width = container.clientWidth || 280;
     let height = container.clientHeight || 240;
-    let dpr = window.devicePixelRatio || 1;
+    let dpr = Math.min(window.devicePixelRatio || 1, 2);
     let rafId: number | null = null;
+    let pulseTimerId: number | null = null;
     let disposed = false;
+
+    const reducedMotionMq = window.matchMedia('(prefers-reduced-motion: reduce)');
+    reducedMotionRef.current = reducedMotionMq.matches;
+
+    const rebuildBgCache = (dark: boolean) => {
+      if (!bgCtx) return;
+      bgCanvas.width = Math.max(1, Math.floor(width * dpr));
+      bgCanvas.height = Math.max(1, Math.floor(height * dpr));
+      bgCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+      const bgGrad = bgCtx.createRadialGradient(
+        width * 0.5,
+        height * 0.45,
+        12,
+        width * 0.5,
+        height * 0.5,
+        Math.max(width, height) * 0.75,
+      );
+      if (dark) {
+        bgGrad.addColorStop(0, '#11162a');
+        bgGrad.addColorStop(0.65, '#0b0e19');
+        bgGrad.addColorStop(1, '#070912');
+      } else {
+        bgGrad.addColorStop(0, '#f8faff');
+        bgGrad.addColorStop(1, '#eef2ff');
+      }
+      bgCtx.fillStyle = bgGrad;
+      bgCtx.fillRect(0, 0, width, height);
+
+      if (mode === 'full') {
+        bgCtx.fillStyle = dark ? 'rgba(148, 163, 184, 0.07)' : 'rgba(99, 102, 241, 0.08)';
+        const step = 36;
+        for (let gx = (width % step) / 2; gx < width; gx += step) {
+          for (let gy = (height % step) / 2; gy < height; gy += step) {
+            bgCtx.fillRect(gx, gy, 1.2, 1.2);
+          }
+        }
+      }
+
+      cachedBgDark = dark;
+    };
 
     const resize = () => {
       width = container.clientWidth || 280;
@@ -301,6 +442,7 @@ export function NeuronGraph({
       canvas.height = Math.floor(height * dpr);
       canvas.style.width = `${width}px`;
       canvas.style.height = `${height}px`;
+      rebuildBgCache(isDarkRef.current);
       wake();
     };
 
@@ -310,11 +452,16 @@ export function NeuronGraph({
       const nCount = sNodes.length;
       if (nCount === 0) return 0;
 
+      const activeId = activeNoteIdRef.current;
+      const dragId = draggingNodeIdRef.current;
       const repulsion = mode === 'local' ? 2400 : 3400;
       const springLen = mode === 'local' ? 78 : 112;
       const gravity = mode === 'local' ? 0.032 : 0.016;
+      const cutoff = mode === 'local' ? 320 : 480;
+      const cutoffSq = cutoff * cutoff;
+      const cooling = dragId !== null ? 1.0 : coolingRef.current;
 
-      // Pairwise Coulomb repulsion
+      // Pairwise Coulomb repulsion with spatial distance cutoff
       for (let i = 0; i < nCount; i++) {
         const a = sNodes[i];
         for (let j = i + 1; j < nCount; j++) {
@@ -322,13 +469,16 @@ export function NeuronGraph({
           let dx = b.x - a.x;
           let dy = b.y - a.y;
           let distSq = dx * dx + dy * dy;
+          if (distSq > cutoffSq) continue;
           if (distSq < 1) {
             dx = (Math.random() - 0.5) * 2;
             dy = (Math.random() - 0.5) * 2;
             distSq = 1;
           }
+          const rawForce = repulsion / distSq;
+          if (rawForce < 0.01) continue;
+          const force = Math.min(rawForce, 22) * cooling;
           const dist = Math.sqrt(distSq);
-          const force = Math.min(repulsion / distSq, 22);
           const fx = (dx / dist) * force;
           const fy = (dy / dist) * force;
           a.vx -= fx;
@@ -344,8 +494,9 @@ export function NeuronGraph({
         const dy = e.target.y - e.source.y;
         const dist = Math.sqrt(dx * dx + dy * dy) || 1;
         const targetDist = e.type === 'wikilink' ? springLen : springLen * 1.25;
-        const stiffness = e.type === 'wikilink' ? 0.035 : 0.014;
+        const stiffness = (e.type === 'wikilink' ? 0.035 : 0.014) * cooling;
         const displacement = dist - targetDist;
+        if (Math.abs(displacement) < 0.25) continue;
         const fx = (dx / dist) * displacement * stiffness;
         const fy = (dy / dist) * displacement * stiffness;
         e.source.vx += fx;
@@ -357,12 +508,12 @@ export function NeuronGraph({
       // Gentle pull toward center (keeps active node anchored gently near center in local mode)
       let totalKinetic = 0;
       for (const node of sNodes) {
-        if (draggingNodeRef.current === node) {
+        if (dragId === node.data.id) {
           node.vx = 0;
           node.vy = 0;
           continue;
         }
-        const pull = mode === 'local' && node.data.id === activeNoteId ? gravity * 3.5 : gravity;
+        const pull = (mode === 'local' && node.data.id === activeId ? gravity * 3.5 : gravity) * cooling;
         node.vx -= node.x * pull;
         node.vy -= node.y * pull;
 
@@ -372,6 +523,11 @@ export function NeuronGraph({
 
         // Cap per-step displacement
         const speed = Math.sqrt(node.vx * node.vx + node.vy * node.vy);
+        if (speed < 0.005) {
+          node.vx = 0;
+          node.vy = 0;
+          continue;
+        }
         if (speed > 18) {
           node.vx = (node.vx / speed) * 18;
           node.vy = (node.vy / speed) * 18;
@@ -381,43 +537,27 @@ export function NeuronGraph({
         totalKinetic += speed;
       }
 
+      if (dragId === null) {
+        coolingRef.current = Math.max(0, coolingRef.current * 0.985);
+      }
+
       return totalKinetic / nCount;
     };
 
-    const draw = (timeMs: number) => {
+    const draw = (timeMs: number, animatePulse: boolean) => {
+      const dark = isDarkRef.current;
+      const activeId = activeNoteIdRef.current;
+      const adjacency = adjacencyRef.current;
+
+      if (cachedBgDark !== dark) {
+        rebuildBgCache(dark);
+      }
+
       ctx.save();
+      // Blit cached cosmic gradient + dot grid
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.drawImage(bgCanvas, 0, 0);
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-
-      // Background cosmic/neural radial gradient
-      const bgGrad = ctx.createRadialGradient(
-        width * 0.5,
-        height * 0.45,
-        12,
-        width * 0.5,
-        height * 0.5,
-        Math.max(width, height) * 0.75,
-      );
-      if (isDark) {
-        bgGrad.addColorStop(0, '#11162a');
-        bgGrad.addColorStop(0.65, '#0b0e19');
-        bgGrad.addColorStop(1, '#070912');
-      } else {
-        bgGrad.addColorStop(0, '#f8faff');
-        bgGrad.addColorStop(1, '#eef2ff');
-      }
-      ctx.fillStyle = bgGrad;
-      ctx.fillRect(0, 0, width, height);
-
-      // Subtle neural grid dots in full mode
-      if (mode === 'full') {
-        ctx.fillStyle = isDark ? 'rgba(148, 163, 184, 0.07)' : 'rgba(99, 102, 241, 0.08)';
-        const step = 36;
-        for (let gx = (width % step) / 2; gx < width; gx += step) {
-          for (let gy = (height % step) / 2; gy < height; gy += step) {
-            ctx.fillRect(gx, gy, 1.2, 1.2);
-          }
-        }
-      }
 
       const { x: panX, y: panY, scale } = transformRef.current;
       ctx.translate(width / 2 + panX, height / 2 + panY);
@@ -426,6 +566,8 @@ export function NeuronGraph({
       const focusId = hoveredIdRef.current;
       const focusNeighbors = focusId ? adjacency.get(focusId) ?? new Set<string>() : null;
       const pulseT = (timeMs * 0.00038) % 1;
+      const pulseSprite = dark ? pulseSpriteDark : pulseSpriteLight;
+      const pulseRadius = 5.5;
 
       // 1. Draw synaptic axon curves
       for (const edge of simEdgesRef.current) {
@@ -441,7 +583,6 @@ export function NeuronGraph({
         const ty = edge.target.y;
         const mx = (sx + tx) / 2;
         const my = (sy + ty) / 2;
-        // Subtle perpendicular curve offset for organic neural look
         const dx = tx - sx;
         const dy = ty - sy;
         const curveFactor = isWiki ? 0.12 : 0.06;
@@ -456,9 +597,9 @@ export function NeuronGraph({
         if (isWiki) {
           ctx.lineWidth = focusId && isHighlighted ? 2.1 : 1.35;
           if (focusId && !isHighlighted) {
-            ctx.strokeStyle = isDark ? 'rgba(129, 140, 248, 0.08)' : 'rgba(79, 70, 229, 0.08)';
+            ctx.strokeStyle = dark ? 'rgba(129, 140, 248, 0.08)' : 'rgba(79, 70, 229, 0.08)';
           } else {
-            ctx.strokeStyle = isDark
+            ctx.strokeStyle = dark
               ? focusId
                 ? 'rgba(129, 140, 248, 0.78)'
                 : 'rgba(129, 140, 248, 0.42)'
@@ -468,20 +609,19 @@ export function NeuronGraph({
           }
           ctx.stroke();
 
-          // Animated synaptic light pulse along highlighted/active wikilink axons
-          if (isHighlighted && (focusId || mode === 'full' || edge.source.data.id === activeNoteId || edge.target.data.id === activeNoteId)) {
+          // Animated synaptic light pulse using cached sprite (only when actively animating)
+          if (animatePulse && isHighlighted && focusId) {
             const t = (pulseT + edge.phaseOffset) % 1;
             const inv = 1 - t;
             const px = inv * inv * sx + 2 * inv * t * cx + t * t * tx;
             const py = inv * inv * sy + 2 * inv * t * cy + t * t * ty;
-
-            const pulseGrad = ctx.createRadialGradient(px, py, 0.5, px, py, 5.5);
-            pulseGrad.addColorStop(0, isDark ? 'rgba(199, 210, 254, 0.95)' : 'rgba(79, 70, 229, 0.95)');
-            pulseGrad.addColorStop(1, 'rgba(99, 102, 241, 0)');
-            ctx.fillStyle = pulseGrad;
-            ctx.beginPath();
-            ctx.arc(px, py, 5.5, 0, Math.PI * 2);
-            ctx.fill();
+            ctx.drawImage(
+              pulseSprite,
+              px - pulseRadius,
+              py - pulseRadius,
+              pulseRadius * 2,
+              pulseRadius * 2,
+            );
           }
         } else {
           // Subtle dashed implicit folder/tag cluster link
@@ -489,10 +629,10 @@ export function NeuronGraph({
           ctx.lineWidth = 0.9;
           ctx.strokeStyle =
             focusId && !isHighlighted
-              ? isDark
+              ? dark
                 ? 'rgba(148, 163, 184, 0.04)'
                 : 'rgba(100, 116, 139, 0.04)'
-              : isDark
+              : dark
                 ? 'rgba(148, 163, 184, 0.16)'
                 : 'rgba(100, 116, 139, 0.2)';
           ctx.stroke();
@@ -501,8 +641,9 @@ export function NeuronGraph({
       }
 
       // 2. Draw glowing neuron nodes + labels
+      const nodeCount = simNodesRef.current.length;
       for (const node of simNodesRef.current) {
-        const isActive = node.data.id === activeNoteId;
+        const isActive = node.data.id === activeId;
         const isHovered = node.data.id === focusId;
         const isNeighbor = Boolean(focusNeighbors?.has(node.data.id));
         const dimmed = Boolean(focusId && !isHovered && !isNeighbor);
@@ -511,31 +652,26 @@ export function NeuronGraph({
         ctx.save();
         ctx.globalAlpha = dimmed ? 0.16 : 1;
 
-        // Outer synaptic glow halo
+        // Pre-rendered outer synaptic glow halo sprite
         if (!node.data.is_ghost) {
           const haloRadius = node.radius * (isHovered || isActive ? 3.2 : 2.3);
-          const halo = ctx.createRadialGradient(
-            node.x,
-            node.y,
-            node.radius * 0.3,
-            node.x,
-            node.y,
-            haloRadius,
+          const sprite = haloSprites[node.data.para_category] ?? haloSprites.other;
+          ctx.drawImage(
+            sprite,
+            node.x - haloRadius,
+            node.y - haloRadius,
+            haloRadius * 2,
+            haloRadius * 2,
           );
-          halo.addColorStop(0, palette.glow);
-          halo.addColorStop(1, 'rgba(0,0,0,0)');
-          ctx.fillStyle = halo;
-          ctx.beginPath();
-          ctx.arc(node.x, node.y, haloRadius, 0, Math.PI * 2);
-          ctx.fill();
         }
 
-        // Active note pulsing outer ring
+        // Active note outer ring (static when settled/reduced-motion, pulsing only during active animation)
         if (isActive) {
-          const ringR = node.radius + 4 + Math.sin(timeMs * 0.004) * 1.4;
+          const pulseDelta = animatePulse ? Math.sin(timeMs * 0.004) * 1.4 : 0;
+          const ringR = node.radius + 4 + pulseDelta;
           ctx.beginPath();
           ctx.arc(node.x, node.y, ringR, 0, Math.PI * 2);
-          ctx.strokeStyle = isDark ? 'rgba(255, 255, 255, 0.72)' : palette.fill;
+          ctx.strokeStyle = dark ? 'rgba(255, 255, 255, 0.72)' : palette.fill;
           ctx.lineWidth = 1.5;
           ctx.stroke();
         }
@@ -545,15 +681,14 @@ export function NeuronGraph({
         ctx.arc(node.x, node.y, node.radius, 0, Math.PI * 2);
         if (node.data.is_ghost) {
           ctx.setLineDash([2.5, 2.5]);
-          ctx.fillStyle = isDark ? 'rgba(148, 163, 184, 0.12)' : 'rgba(100, 116, 139, 0.1)';
+          ctx.fillStyle = dark ? 'rgba(148, 163, 184, 0.12)' : 'rgba(100, 116, 139, 0.1)';
           ctx.fill();
-          ctx.strokeStyle = isDark ? 'rgba(148, 163, 184, 0.65)' : 'rgba(100, 116, 139, 0.65)';
+          ctx.strokeStyle = dark ? 'rgba(148, 163, 184, 0.65)' : 'rgba(100, 116, 139, 0.65)';
           ctx.lineWidth = 1.3;
           ctx.stroke();
         } else {
           ctx.fillStyle = palette.fill;
           ctx.fill();
-          // Bright specular neuron nucleus core
           ctx.beginPath();
           ctx.arc(
             node.x - node.radius * 0.26,
@@ -566,14 +701,14 @@ export function NeuronGraph({
           ctx.fill();
         }
 
-        // Crisp node label (always visible in local mode, or when zoomed/important/hovered in full mode)
+        // Crisp node label
         const showLabel =
           mode === 'local' ||
           isHovered ||
           isActive ||
           isNeighbor ||
           node.data.link_count >= 2 ||
-          simNodesRef.current.length <= 28 ||
+          nodeCount <= 28 ||
           scale >= 1.15;
 
         if (showLabel) {
@@ -584,7 +719,7 @@ export function NeuronGraph({
           ctx.font = `${isHovered || isActive ? '600' : '500'} ${mode === 'local' ? 10.5 : 11}px system-ui, -apple-system, sans-serif`;
           ctx.textAlign = 'center';
           ctx.textBaseline = 'top';
-          ctx.fillStyle = isDark
+          ctx.fillStyle = dark
             ? isHovered || isActive
               ? '#f8fafc'
               : 'rgba(226, 232, 240, 0.82)'
@@ -600,34 +735,95 @@ export function NeuronGraph({
       ctx.restore();
     };
 
+    const clearPulseTimer = () => {
+      if (pulseTimerId !== null) {
+        window.clearTimeout(pulseTimerId);
+        pulseTimerId = null;
+      }
+    };
+
     const tick = (timeMs: number) => {
       if (disposed) return;
       rafId = null;
 
-      if (energyRef.current > 0.04 || draggingNodeRef.current) {
+      const isDragging = draggingNodeIdRef.current !== null;
+      const physicsActive = (energyRef.current > 0.04 && coolingRef.current > 0.04) || isDragging;
+      if (physicsActive) {
         const avgSpeed = stepPhysics();
-        energyRef.current = draggingNodeRef.current ? 0.5 : Math.max(avgSpeed, energyRef.current * 0.94);
+        energyRef.current = isDragging ? 0.5 : Math.max(avgSpeed, energyRef.current * 0.92);
+        if (avgSpeed < 0.04 && !isDragging) {
+          energyRef.current = Math.min(energyRef.current, avgSpeed);
+        }
       }
 
-      draw(timeMs);
+      const focusId = hoveredIdRef.current;
+      const canAnimateHoverPulse =
+        mode === 'full' &&
+        !reducedMotionRef.current &&
+        focusId !== null &&
+        simEdgesRef.current.some(
+          (e) =>
+            e.type === 'wikilink' &&
+            (e.source.data.id === focusId || e.target.data.id === focusId),
+        );
 
-      const hasWikilinks = simEdgesRef.current.some((e) => e.type === 'wikilink');
-      const shouldKeepAnimating =
-        energyRef.current > 0.04 ||
-        Boolean(draggingNodeRef.current) ||
-        Boolean(hoveredIdRef.current) ||
-        (mode === 'full' && hasWikilinks);
+      const stillPhysics =
+        (energyRef.current > 0.04 && coolingRef.current > 0.04) || draggingNodeIdRef.current !== null;
 
-      if (shouldKeepAnimating) {
+      draw(timeMs, canAnimateHoverPulse || (stillPhysics && !reducedMotionRef.current));
+
+      if (stillPhysics) {
+        clearPulseTimer();
         rafId = requestAnimationFrame(tick);
+      } else if (canAnimateHoverPulse) {
+        // Optional ~20fps throttled hover pulse strictly in Full mode when reduced-motion is off
+        clearPulseTimer();
+        pulseTimerId = window.setTimeout(() => {
+          pulseTimerId = null;
+          if (!disposed && rafId === null) {
+            rafId = requestAnimationFrame(tick);
+          }
+        }, 50);
+      } else {
+        // Cleanly sleep at 0% CPU
+        clearPulseTimer();
       }
     };
 
     const wake = () => {
-      if (disposed || rafId !== null) return;
+      if (disposed) return;
+      clearPulseTimer();
+      if (rafId !== null) return;
       rafId = requestAnimationFrame(tick);
     };
     wakeRef.current = wake;
+
+    // Native non-passive wheel listener to zoom around cursor without console warnings or panel scroll
+    const onNativeWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      const rect = canvas.getBoundingClientRect();
+      const sx = e.clientX - rect.left;
+      const sy = e.clientY - rect.top;
+      const cx = rect.width / 2;
+      const cy = rect.height / 2;
+      const { x: panX, y: panY, scale: prevScale } = transformRef.current;
+      const worldX = (sx - cx - panX) / prevScale;
+      const worldY = (sy - cy - panY) / prevScale;
+      const zoomFactor = e.deltaY < 0 ? 1.12 : 0.89;
+      const nextScale = Math.min(Math.max(prevScale * zoomFactor, MIN_SCALE), MAX_SCALE);
+      transformRef.current.scale = nextScale;
+      transformRef.current.x = sx - cx - worldX * nextScale;
+      transformRef.current.y = sy - cy - worldY * nextScale;
+      wake();
+    };
+
+    const onReducedMotionChange = (e: MediaQueryListEvent) => {
+      reducedMotionRef.current = e.matches;
+      wake();
+    };
+
+    canvas.addEventListener('wheel', onNativeWheel, { passive: false });
+    reducedMotionMq.addEventListener('change', onReducedMotionChange);
 
     resize();
     const ro = new ResizeObserver(resize);
@@ -636,9 +832,12 @@ export function NeuronGraph({
     return () => {
       disposed = true;
       ro.disconnect();
+      canvas.removeEventListener('wheel', onNativeWheel);
+      reducedMotionMq.removeEventListener('change', onReducedMotionChange);
+      clearPulseTimer();
       if (rafId !== null) cancelAnimationFrame(rafId);
     };
-  }, [adjacency, activeNoteId, isDark, mode]);
+  }, [mode]);
 
   const screenToWorld = (clientX: number, clientY: number) => {
     const rect = canvasRef.current?.getBoundingClientRect();
@@ -674,30 +873,96 @@ export function NeuronGraph({
     }
   };
 
+  const getPinchMetrics = () => {
+    const pts = Array.from(activePointersRef.current.values());
+    if (pts.length < 2) return null;
+    const [a, b] = pts;
+    return {
+      dist: Math.hypot(a.x - b.x, a.y - b.y),
+      midX: (a.x + b.x) / 2,
+      midY: (a.y + b.y) / 2,
+    };
+  };
+
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    activePointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore if pointer capture is unsupported or already released
+    }
+
+    if (activePointersRef.current.size >= 2) {
+      wasPinchingRef.current = true;
+      draggingNodeIdRef.current = null;
+      isPanningRef.current = false;
+      pinchStateRef.current = getPinchMetrics();
+      return;
+    }
+
+    wasPinchingRef.current = false;
+    pinchStateRef.current = null;
     const world = screenToWorld(e.clientX, e.clientY);
     const hit = hitTestNode(world.x, world.y);
     pointerDownPosRef.current = { x: e.clientX, y: e.clientY };
     lastPointerRef.current = { x: e.clientX, y: e.clientY };
 
     if (hit) {
-      draggingNodeRef.current = hit;
-      e.currentTarget.setPointerCapture(e.pointerId);
+      draggingNodeIdRef.current = hit.data.id;
+      coolingRef.current = 1.0;
       wakeRef.current();
     } else {
       isPanningRef.current = true;
-      e.currentTarget.setPointerCapture(e.pointerId);
     }
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (activePointersRef.current.has(e.pointerId)) {
+      activePointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    }
+
+    if (activePointersRef.current.size >= 2) {
+      const next = getPinchMetrics();
+      const prev = pinchStateRef.current;
+      const rect = canvasRef.current?.getBoundingClientRect();
+      if (next && prev && prev.dist > 0 && next.dist > 0 && rect) {
+        const cx = rect.width / 2;
+        const cy = rect.height / 2;
+        const prevMidX = prev.midX - rect.left;
+        const prevMidY = prev.midY - rect.top;
+        const curMidX = next.midX - rect.left;
+        const curMidY = next.midY - rect.top;
+        const { x: panX, y: panY, scale: prevScale } = transformRef.current;
+        const worldX = (prevMidX - cx - panX) / prevScale;
+        const worldY = (prevMidY - cy - panY) / prevScale;
+        const nextScale = Math.min(
+          Math.max(prevScale * (next.dist / prev.dist), MIN_SCALE),
+          MAX_SCALE,
+        );
+        transformRef.current.scale = nextScale;
+        transformRef.current.x = curMidX - cx - worldX * nextScale;
+        transformRef.current.y = curMidY - cy - worldY * nextScale;
+        wakeRef.current();
+      }
+      pinchStateRef.current = next;
+      return;
+    }
+
     const world = screenToWorld(e.clientX, e.clientY);
 
-    if (draggingNodeRef.current) {
-      draggingNodeRef.current.x = world.x;
-      draggingNodeRef.current.y = world.y;
-      energyRef.current = 0.5;
-      wakeRef.current();
+    if (draggingNodeIdRef.current) {
+      const dragged = simNodesRef.current.find((s) => s.data.id === draggingNodeIdRef.current);
+      if (dragged) {
+        dragged.x = world.x;
+        dragged.y = world.y;
+        dragged.vx = 0;
+        dragged.vy = 0;
+        energyRef.current = 0.5;
+        coolingRef.current = 1.0;
+        wakeRef.current();
+      } else {
+        draggingNodeIdRef.current = null;
+      }
       return;
     }
 
@@ -720,24 +985,67 @@ export function NeuronGraph({
     }
   };
 
-  const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
+  const endPointer = (e: React.PointerEvent<HTMLCanvasElement>, cancelled: boolean) => {
+    activePointersRef.current.delete(e.pointerId);
+    try {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // Ignore release errors
+    }
+
+    if (activePointersRef.current.size >= 2) {
+      pinchStateRef.current = getPinchMetrics();
+      return;
+    }
+
+    if (activePointersRef.current.size === 1) {
+      pinchStateRef.current = null;
+      const remaining = activePointersRef.current.values().next().value;
+      if (remaining) {
+        lastPointerRef.current = { x: remaining.x, y: remaining.y };
+        isPanningRef.current = !cancelled;
+      }
+      return;
+    }
+
+    const wasPinching = wasPinchingRef.current;
+    wasPinchingRef.current = false;
+    pinchStateRef.current = null;
+
+    const draggedId = draggingNodeIdRef.current;
+    draggingNodeIdRef.current = null;
+    isPanningRef.current = false;
+
+    if (cancelled || wasPinching) {
+      wakeRef.current();
+      return;
+    }
+
     const movedDist = Math.hypot(
       e.clientX - pointerDownPosRef.current.x,
       e.clientY - pointerDownPosRef.current.y,
     );
-    const dragged = draggingNodeRef.current;
-    draggingNodeRef.current = null;
-    isPanningRef.current = false;
+    const dragged = draggedId
+      ? simNodesRef.current.find((s) => s.data.id === draggedId) ?? null
+      : null;
 
     if (dragged && movedDist < 6) {
       if (e.pointerType === 'touch') {
         const now = Date.now();
-        if (lastTapRef.current && lastTapRef.current.id === dragged.data.id && now - lastTapRef.current.time < 420) {
+        if (
+          lastTapRef.current &&
+          lastTapRef.current.id === dragged.data.id &&
+          now - lastTapRef.current.time < 420
+        ) {
           activateNode(dragged.data);
+          selectedMobileNodeIdRef.current = null;
           setSelectedMobileNode(null);
         } else {
           lastTapRef.current = { id: dragged.data.id, time: now };
           hoveredIdRef.current = dragged.data.id;
+          selectedMobileNodeIdRef.current = dragged.data.id;
           setSelectedMobileNode(dragged.data);
           wakeRef.current();
         }
@@ -746,41 +1054,10 @@ export function NeuronGraph({
       }
     } else if (!dragged && movedDist < 6 && e.pointerType === 'touch') {
       hoveredIdRef.current = null;
+      selectedMobileNodeIdRef.current = null;
       setSelectedMobileNode(null);
       wakeRef.current();
     }
-  };
-
-  const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
-    e.preventDefault();
-    const zoomFactor = e.deltaY < 0 ? 1.12 : 0.89;
-    const prevScale = transformRef.current.scale;
-    const nextScale = Math.min(Math.max(prevScale * zoomFactor, 0.32), 3.6);
-    transformRef.current.scale = nextScale;
-    wakeRef.current();
-  };
-
-  // Two-finger pinch-to-zoom on Android/iOS touchscreens
-  const handleTouchMove = (e: React.TouchEvent<HTMLCanvasElement>) => {
-    if (e.touches.length === 2) {
-      const dist = Math.hypot(
-        e.touches[0].clientX - e.touches[1].clientX,
-        e.touches[0].clientY - e.touches[1].clientY,
-      );
-      if (pinchDistRef.current !== null && pinchDistRef.current > 0) {
-        const factor = dist / pinchDistRef.current;
-        transformRef.current.scale = Math.min(
-          Math.max(transformRef.current.scale * factor, 0.32),
-          3.6,
-        );
-        wakeRef.current();
-      }
-      pinchDistRef.current = dist;
-    }
-  };
-
-  const handleTouchEnd = () => {
-    pinchDistRef.current = null;
   };
 
   const previewNode = selectedMobileNode ?? hoveredNode;
@@ -798,19 +1075,16 @@ export function NeuronGraph({
         ref={canvasRef}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
-        onPointerUp={handlePointerUp}
-        onPointerLeave={() => {
-          draggingNodeRef.current = null;
-          isPanningRef.current = false;
-          if (!selectedMobileNode) {
+        onPointerUp={(e) => endPointer(e, false)}
+        onPointerCancel={(e) => endPointer(e, true)}
+        onPointerLeave={(e) => {
+          if (e.pointerType === 'touch' || activePointersRef.current.size > 0) return;
+          if (!selectedMobileNodeIdRef.current) {
             hoveredIdRef.current = null;
             setHoveredNode(null);
             wakeRef.current();
           }
         }}
-        onWheel={handleWheel}
-        onTouchMove={handleTouchMove}
-        onTouchEnd={handleTouchEnd}
         className="block h-full w-full touch-none cursor-grab active:cursor-grabbing"
       />
 
@@ -821,7 +1095,11 @@ export function NeuronGraph({
           onClick={resetCamera}
           title="Reset tampilan neuron"
           aria-label="Reset graph zoom"
-          className="rounded-lg border border-white/10 bg-black/45 p-1.5 text-slate-200 backdrop-blur-sm transition hover:bg-black/65"
+          className={`rounded-lg border p-1.5 backdrop-blur-sm transition ${
+            isDark
+              ? 'border-white/10 bg-black/45 text-slate-200 hover:bg-black/65'
+              : 'border-slate-300/70 bg-white/80 text-slate-700 hover:bg-white'
+          }`}
         >
           <RotateCcw className="h-3.5 w-3.5" />
         </button>
@@ -831,7 +1109,11 @@ export function NeuronGraph({
             onClick={onExpandFull}
             title="Buka Full Neural Map (Ctrl+Shift+G)"
             aria-label="Open full neural map"
-            className="rounded-lg border border-white/10 bg-black/45 p-1.5 text-slate-200 backdrop-blur-sm transition hover:bg-black/65"
+            className={`rounded-lg border p-1.5 backdrop-blur-sm transition ${
+              isDark
+                ? 'border-white/10 bg-black/45 text-slate-200 hover:bg-black/65'
+                : 'border-slate-300/70 bg-white/80 text-slate-700 hover:bg-white'
+            }`}
           >
             <Maximize2 className="h-3.5 w-3.5" />
           </button>
@@ -840,7 +1122,11 @@ export function NeuronGraph({
 
       {/* Empty graph hint */}
       {visibleNodes.length === 0 && (
-        <div className="pointer-events-none absolute inset-0 flex items-center justify-center p-4 text-center text-xs text-slate-400">
+        <div
+          className={`pointer-events-none absolute inset-0 flex items-center justify-center p-4 text-center text-xs ${
+            isDark ? 'text-slate-400' : 'text-slate-500'
+          }`}
+        >
           Belum ada neuron catatan untuk ditampilkan.
         </div>
       )}
@@ -848,9 +1134,11 @@ export function NeuronGraph({
       {/* Floating Hover / Tap Inspection Card */}
       {previewNode && (
         <div
-          className={`absolute bottom-2.5 left-2.5 right-2.5 z-10 rounded-xl border border-white/15 bg-slate-950/88 p-3 text-slate-100 shadow-2xl backdrop-blur-md ${
-            mode === 'full' ? 'max-w-sm' : ''
-          }`}
+          className={`absolute bottom-2.5 left-2.5 right-2.5 z-10 rounded-xl border p-3 shadow-2xl backdrop-blur-md ${
+            isDark
+              ? 'border-white/15 bg-slate-950/88 text-slate-100'
+              : 'border-slate-200/90 bg-white/92 text-slate-900'
+          } ${mode === 'full' ? 'max-w-sm' : ''}`}
         >
           <div className="flex items-start justify-between gap-2">
             <div className="min-w-0 flex-1">
@@ -867,11 +1155,15 @@ export function NeuronGraph({
                       : `0 0 8px ${PARA_COLORS[previewNode.para_category].glow}`,
                   }}
                 />
-                <span className="truncate text-xs font-semibold text-white">
+                <span className="truncate text-xs font-semibold">
                   {previewNode.title}
                 </span>
               </div>
-              <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[10px] text-slate-400">
+              <div
+                className={`mt-1 flex flex-wrap items-center gap-1.5 text-[10px] ${
+                  isDark ? 'text-slate-400' : 'text-slate-500'
+                }`}
+              >
                 <span
                   className="rounded-full px-1.5 py-0.5 font-medium"
                   style={{
@@ -913,7 +1205,11 @@ export function NeuronGraph({
             )}
           </div>
           {previewNode.excerpt && (
-            <p className="mt-1.5 line-clamp-2 text-[11px] leading-relaxed text-slate-300">
+            <p
+              className={`mt-1.5 line-clamp-2 text-[11px] leading-relaxed ${
+                isDark ? 'text-slate-300' : 'text-slate-600'
+              }`}
+            >
               {previewNode.excerpt}
             </p>
           )}

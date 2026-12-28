@@ -101,4 +101,26 @@ describe('shared/payloadCodec', () => {
       decodeTransportPayload({ encoding: 'gzip+base64', encoded_payload: btoa('not gzip data') }),
     ).rejects.toBeInstanceOf(InvalidEncodedPayloadError);
   });
+
+  it('rejects oversized payloads upfront in encodeTransportPayload without falling back to base64 (P1-18)', async () => {
+    const huge = { title: 'Too Big', content_md: 'X'.repeat(4 * 1024 * 1024 + 1024) };
+    await expect(encodeTransportPayload(huge)).rejects.toBeInstanceOf(PayloadTooLargeError);
+    await expect(encodeTransportPayload(huge, { forcePlainBase64: true })).rejects.toBeInstanceOf(
+      PayloadTooLargeError,
+    );
+  });
+
+  it('rejects oversized plain base64 payloads before decoding via estimated byte length (P2-10)', async () => {
+    const payload = { title: 'Plain', content_md: 'B'.repeat(20_000) };
+    const envelope = await encodeTransportPayload(payload, { forcePlainBase64: true });
+    // Fails even when string is well below MAX_ENCODED_BASE64_LENGTH
+    await expect(decodeTransportPayload(envelope, 5_000)).rejects.toBeInstanceOf(
+      PayloadTooLargeError,
+    );
+
+    // Also verifies invalid garbage string exceeding limit throws PayloadTooLargeError before atob()
+    await expect(
+      decodeTransportPayload({ encoding: 'base64', encoded_payload: '%'.repeat(16_000) }, 5_000),
+    ).rejects.toBeInstanceOf(PayloadTooLargeError);
+  });
 });

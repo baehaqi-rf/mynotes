@@ -1,5 +1,7 @@
 import type { Context } from 'hono';
 import {
+  buildNoteExcerpt,
+  classifyParaCategory,
   formatWibDate,
   formatWibTime,
   insertIntoDailyNoteSection,
@@ -9,7 +11,10 @@ import { sanitizeFts5Query } from '../utils/ftsSanitizer';
 import {
   buildKnowledgeGraph,
   clearNoteLinksForNote,
+  DEFAULT_D1_BATCH_CHUNK_SIZE,
+  executeChunkedBatch,
   findOrCreateDailyNote,
+  getFolderPathById,
   getNoteLinksReport,
   propagateNoteRenameLinks,
   syncNoteLinksForNote,
@@ -18,8 +23,27 @@ import { MAX_REVISIONS_PER_NOTE, shouldCreateRevision } from '../utils/revisions
 
 const SUPPORTED_PROTOCOL_VERSIONS = new Set(['2025-06-18', '2025-03-26', '2024-11-05']);
 const DEFAULT_PROTOCOL_VERSION = '2025-03-26';
+const MAX_JSON_RPC_BATCH_SIZE = 20;
 const BASE64_IMAGE_REGEX =
-  /data:image\/(?:png|jpe?g|webp|gif|bmp|avif|svg\+xml);base64,[A-Za-z0-9+/=]{100,}/i;
+  /data:image\/[a-z0-9.+-]+(?:;[^;,]+)*;base64,[A-Za-z0-9+/=]{100,}/i;
+const MUTATING_MCP_TOOLS = new Set([
+  'create_note',
+  'update_note',
+  'append_to_note',
+  'delete_note',
+  'restore_note',
+  'create_folder',
+  'update_folder',
+  'delete_folder',
+  'append_daily_note',
+]);
+
+class McpUserError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'McpUserError';
+  }
+}
 
 interface JsonRpcRequest {
   jsonrpc: '2.0';
@@ -572,8 +596,18 @@ async function callMcpTool(
   env: Env,
   name: string,
   args: Record<string, unknown>,
+  mcpScopes?: string[],
 ): Promise<{ content: Array<{ type: 'text'; text: string }>; isError?: boolean }> {
   const db = env.DB;
+
+  if (Array.isArray(mcpScopes)) {
+    const requiresWrite =
+      MUTATING_MCP_TOOLS.has(name) ||
+      (name === 'get_daily_note' && args.auto_create !== false);
+    if (requiresWrite && !mcpScopes.includes('notes:write')) {
+      return toolError('Insufficient scope: notes:write required');
+    }
+  }
 
   switch (name) {
     case 'list_notes': {
@@ -590,7 +624,7 @@ async function callMcpTool(
           'SELECT id, name, parent_id, sort_order, sync_seq, created_at, updated_at, deleted_at FROM folders WHERE deleted_at IS NULL',
         ),
         db.prepare(
-          `SELECT id, folder_id, title, content_md, tags, is_pinned, version, sync_seq, created_at, updated_at, deleted_at
+          `SELECT id, folder_id, title, SUBSTR(content_md, 1, 600) AS content_md, tags, is_pinned, version, sync_seq, created_at, updated_at, deleted_at
            FROM notes
            ${includeTrash ? '' : 'WHERE deleted_at IS NULL'}
            ORDER BY (deleted_at IS NOT NULL) ASC, is_pinned DESC, updated_at DESC`,
@@ -701,7 +735,7 @@ async function callMcpTool(
            INNER JOIN notes ON notes.id = notes_fts.note_id
            WHERE notes_fts MATCH ?
              AND notes.deleted_at IS NULL
-           ORDER BY bm25(notes_fts, 10.0, 2.0, 5.0)
+           ORDER BY bm25(notes_fts, 0.0, 10.0, 2.0, 5.0)
            LIMIT ?`,
         )
         .bind(ftsQuery, limit)
@@ -736,11 +770,23 @@ async function callMcpTool(
         );
       }
 
-      const folderId = await resolveValidFolderId(
-        db,
-        typeof args.folder_id === 'string' ? args.folder_id : null,
-        typeof args.folder_name === 'string' ? args.folder_name : undefined,
-      );
+      const explicitFolderId =
+        typeof args.folder_id === 'string' && args.folder_id.trim()
+          ? args.folder_id.trim()
+          : null;
+      const explicitFolderName =
+        !explicitFolderId && typeof args.folder_name === 'string' && args.folder_name.trim()
+          ? args.folder_name.trim()
+          : undefined;
+
+      const folderId = await resolveValidFolderId(db, explicitFolderId, explicitFolderName);
+      if (explicitFolderId && !folderId) {
+        return toolError(`Folder not found: ${explicitFolderId}`);
+      }
+      if (explicitFolderName && !folderId) {
+        return toolError(`Folder not found: ${explicitFolderName}`);
+      }
+
       const tags = normalizeTagsInput(args.tags);
       const tagsJson = JSON.stringify(tags);
       const isPinned = args.is_pinned ? 1 : 0;
@@ -807,10 +853,8 @@ async function callMcpTool(
         .first<RawNoteRow>();
       if (!existing) return toolError(`Note not found: ${noteId}`);
 
-      if (
-        typeof args.expected_version === 'number' &&
-        args.expected_version !== existing.version
-      ) {
+      const enforceVersion = typeof args.expected_version === 'number';
+      if (enforceVersion && args.expected_version !== existing.version) {
         return toolError(
           `Version conflict: expected v${args.expected_version}, but server is at v${existing.version}. Read the latest note with get_note first.`,
         );
@@ -822,20 +866,30 @@ async function callMcpTool(
         return toolError('Inline base64 images are prohibited to protect D1 row limits.');
       }
 
-      // Reset content_json to '{}' ONLY when content_md changed so web UI renders fresh Markdown;
-      // preserve existing rich content_json (e.g. DataGrid) when only metadata changed.
-      const nextContentJson = contentMdProvided ? '{}' : existing.content_json;
+      // Reset content_json to '{}' ONLY when content_md actually changed so web UI renders fresh Markdown;
+      // preserve existing rich content_json (e.g. DataGrid) on metadata-only or no-op content_md edits.
+      const contentMdChanged = contentMdProvided && nextContentMd !== existing.content_md;
+      const nextContentJson = contentMdChanged ? '{}' : existing.content_json;
       const nextTitle =
         typeof args.title === 'string'
           ? args.title.trim().slice(0, 300) || 'Untitled'
           : existing.title;
-      const nextFolderId =
-        args.folder_id !== undefined
-          ? await resolveValidFolderId(
-              db,
-              typeof args.folder_id === 'string' ? args.folder_id : null,
-            )
-          : existing.folder_id;
+
+      let nextFolderId = existing.folder_id;
+      if (args.folder_id !== undefined) {
+        if (args.folder_id === null) {
+          nextFolderId = null;
+        } else if (typeof args.folder_id === 'string' && args.folder_id.trim()) {
+          const resolved = await resolveValidFolderId(db, args.folder_id.trim());
+          if (!resolved) {
+            return toolError(`Folder not found: ${args.folder_id.trim()}`);
+          }
+          nextFolderId = resolved;
+        } else {
+          nextFolderId = null;
+        }
+      }
+
       const nextTagsJson =
         args.tags !== undefined ? JSON.stringify(normalizeTagsInput(args.tags)) : existing.tags;
       const nextIsPinned =
@@ -844,131 +898,172 @@ async function callMcpTool(
       const now = Date.now();
       const nextVersion = existing.version + 1;
 
+      const updateSql = enforceVersion
+        ? `UPDATE notes
+           SET folder_id = ?, title = ?, content_json = ?, content_md = ?, tags = ?,
+               is_pinned = ?, version = ?,
+               sync_seq = (SELECT current_seq + 1 FROM sync_counter WHERE id = 1),
+               updated_at = ?
+           WHERE id = ? AND version = ?`
+        : `UPDATE notes
+           SET folder_id = ?, title = ?, content_json = ?, content_md = ?, tags = ?,
+               is_pinned = ?, version = ?,
+               sync_seq = (SELECT current_seq + 1 FROM sync_counter WHERE id = 1),
+               updated_at = ?
+           WHERE id = ?`;
+
+      const updateBind: unknown[] = [
+        nextFolderId,
+        nextTitle,
+        nextContentJson,
+        nextContentMd,
+        nextTagsJson,
+        nextIsPinned,
+        nextVersion,
+        now,
+        noteId,
+      ];
+      if (enforceVersion) {
+        updateBind.push(args.expected_version);
+      }
+
+      const [updateRes, , fetchRes] = await db.batch([
+        db.prepare(updateSql).bind(...updateBind),
+        db.prepare(
+          'UPDATE sync_counter SET current_seq = current_seq + 1 WHERE id = 1 AND changes() = 1',
+        ),
+        db.prepare('SELECT * FROM notes WHERE id = ?').bind(noteId),
+      ]);
+
+      const changedRows = updateRes.meta?.changes ?? 0;
+      const updated = fetchRes.results?.[0] as unknown as RawNoteRow | undefined;
+
+      if (changedRows !== 1) {
+        if (!updated) return toolError(`Note not found: ${noteId}`);
+        return toolError(
+          `Version conflict: expected v${args.expected_version}, but server is at v${updated.version}. Read the latest note with get_note first.`,
+        );
+      }
+
+      // Create revision snapshots ONLY after the conditional UPDATE succeeds
       const lastRevision = await db
         .prepare(
           `SELECT title, content_md, created_at
            FROM note_revisions
            WHERE note_id = ?
-           ORDER BY created_at DESC
+           ORDER BY created_at DESC, version DESC, id DESC
            LIMIT 1`,
         )
         .bind(noteId)
         .first<{ title: string; content_md: string; created_at: number }>();
 
       const needsPreEditSafetySnapshot =
-        contentMdProvided &&
-        existing.content_md !== nextContentMd &&
-        (!lastRevision || lastRevision.content_md !== existing.content_md);
-      const createSnapshot = shouldCreateRevision(lastRevision, nextContentMd, nextTitle, now);
+        contentMdChanged && (!lastRevision || lastRevision.content_md !== existing.content_md);
 
-      const statements: D1PreparedStatement[] = [];
+      const preTimestamp = Math.max(now - 1, (lastRevision?.created_at ?? 0) + 1);
+      const postTimestamp = Math.max(now, preTimestamp + 1);
 
-      // Guardrail: save a pre-edit revision snapshot before an AI agent modifies content
-      // so the user can always roll back via Version History.
-      if (needsPreEditSafetySnapshot) {
-        const preRevId = crypto.randomUUID();
-        statements.push(
-          db
-            .prepare(
-              `INSERT INTO note_revisions (id, note_id, title, content_json, content_md, version, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?)`,
-            )
-            .bind(
-              preRevId,
-              noteId,
-              existing.title,
-              existing.content_json,
-              existing.content_md,
-              existing.version,
-              now - 1,
-            ),
-        );
-      }
-
-      statements.push(
-        db.prepare('UPDATE sync_counter SET current_seq = current_seq + 1 WHERE id = 1'),
-        db
-          .prepare(
-            `UPDATE notes
-             SET folder_id = ?, title = ?, content_json = ?, content_md = ?, tags = ?,
-                 is_pinned = ?, version = ?,
-                 sync_seq = (SELECT current_seq FROM sync_counter WHERE id = 1),
-                 updated_at = ?
-             WHERE id = ?`,
-          )
-          .bind(
-            nextFolderId,
-            nextTitle,
-            nextContentJson,
-            nextContentMd,
-            nextTagsJson,
-            nextIsPinned,
-            nextVersion,
-            now,
-            noteId,
-          ),
+      const effectiveLatestRevision = needsPreEditSafetySnapshot
+        ? { title: existing.title, content_md: existing.content_md, created_at: preTimestamp }
+        : lastRevision;
+      const createSnapshot = shouldCreateRevision(
+        effectiveLatestRevision,
+        nextContentMd,
+        nextTitle,
+        postTimestamp,
       );
 
-      if (createSnapshot || needsPreEditSafetySnapshot) {
-        if (createSnapshot) {
-          const revId = crypto.randomUUID();
-          statements.push(
+      if (needsPreEditSafetySnapshot || createSnapshot) {
+        const revStatements: D1PreparedStatement[] = [];
+        if (needsPreEditSafetySnapshot) {
+          revStatements.push(
             db
               .prepare(
                 `INSERT INTO note_revisions (id, note_id, title, content_json, content_md, version, created_at)
                  VALUES (?, ?, ?, ?, ?, ?, ?)`,
               )
-              .bind(revId, noteId, nextTitle, nextContentJson, nextContentMd, nextVersion, now),
+              .bind(
+                crypto.randomUUID(),
+                noteId,
+                existing.title,
+                existing.content_json,
+                existing.content_md,
+                existing.version,
+                preTimestamp,
+              ),
           );
         }
-        statements.push(
+        if (createSnapshot) {
+          revStatements.push(
+            db
+              .prepare(
+                `INSERT INTO note_revisions (id, note_id, title, content_json, content_md, version, created_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?)`,
+              )
+              .bind(
+                crypto.randomUUID(),
+                noteId,
+                nextTitle,
+                nextContentJson,
+                nextContentMd,
+                nextVersion,
+                postTimestamp,
+              ),
+          );
+        }
+        revStatements.push(
           db
             .prepare(
               `DELETE FROM note_revisions
                WHERE note_id = ?
                  AND id NOT IN (
-                   SELECT id FROM note_revisions WHERE note_id = ? ORDER BY created_at DESC LIMIT ?
+                   SELECT id FROM note_revisions
+                   WHERE note_id = ?
+                   ORDER BY created_at DESC, version DESC, id DESC
+                   LIMIT ?
                  )`,
             )
             .bind(noteId, noteId, MAX_REVISIONS_PER_NOTE),
         );
+        await db.batch(revStatements);
       }
 
-      statements.push(db.prepare('SELECT * FROM notes WHERE id = ?').bind(noteId));
-      const results = await db.batch(statements);
-      const updated = results[results.length - 1].results?.[0] as unknown as RawNoteRow;
-
+      const finalNote = updated ?? existing;
       let updatedReferencingNotes = 0;
-      if (updated) {
+      if (finalNote.deleted_at === null) {
         await syncNoteLinksForNote(
           db,
-          updated.id,
-          updated.title,
-          updated.content_md,
-          updated.folder_id,
+          finalNote.id,
+          finalNote.title,
+          finalNote.content_md,
+          finalNote.folder_id,
         );
-        if (existing.title.trim().toLowerCase() !== updated.title.trim().toLowerCase()) {
+        if (existing.title.trim().toLowerCase() !== finalNote.title.trim().toLowerCase()) {
+          const oldFolderPath = await getFolderPathById(db, existing.folder_id);
           updatedReferencingNotes = await propagateNoteRenameLinks(
             db,
-            updated.id,
+            finalNote.id,
             existing.title,
-            updated.title,
+            finalNote.title,
+            oldFolderPath,
           );
         }
+      } else {
+        await clearNoteLinksForNote(db, finalNote.id);
       }
 
       return toolOk({
         updated: true,
         updated_referencing_notes: updatedReferencingNotes,
         note: {
-          id: updated.id,
-          title: updated.title,
-          folder_id: updated.folder_id,
-          tags: parseTags(updated.tags),
-          is_pinned: Boolean(updated.is_pinned),
-          version: updated.version,
-          sync_seq: updated.sync_seq,
-          updated_at: updated.updated_at,
+          id: finalNote.id,
+          title: finalNote.title,
+          folder_id: finalNote.folder_id,
+          tags: parseTags(finalNote.tags),
+          is_pinned: Boolean(finalNote.is_pinned),
+          version: finalNote.version,
+          sync_seq: finalNote.sync_seq,
+          updated_at: finalNote.updated_at,
         },
       });
     }
@@ -983,20 +1078,34 @@ async function callMcpTool(
         return toolError('Inline base64 images are prohibited to protect D1 row limits.');
       }
 
-      const existing = await db
-        .prepare('SELECT * FROM notes WHERE id = ?')
-        .bind(noteId)
-        .first<RawNoteRow>();
-      if (!existing) return toolError(`Note not found: ${noteId}`);
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const existing = await db
+          .prepare('SELECT * FROM notes WHERE id = ?')
+          .bind(noteId)
+          .first<RawNoteRow>();
+        if (!existing) return toolError(`Note not found: ${noteId}`);
 
-      const combinedMd = existing.content_md.trim().length > 0
-        ? `${existing.content_md.trimEnd()}${separator}${markdown}`
-        : markdown;
+        const combinedMd =
+          existing.content_md.trim().length > 0
+            ? `${existing.content_md.trimEnd()}${separator}${markdown}`
+            : markdown;
 
-      return callMcpTool(env, 'update_note', {
-        note_id: noteId,
-        content_md: combinedMd,
-      });
+        const updateRes = await callMcpTool(
+          env,
+          'update_note',
+          {
+            note_id: noteId,
+            content_md: combinedMd,
+            expected_version: existing.version,
+          },
+          mcpScopes,
+        );
+        if (!updateRes.isError) return updateRes;
+        if (!updateRes.content[0]?.text.includes('Version conflict') || attempt === 2) {
+          return updateRes;
+        }
+      }
+      return toolError('Failed to append due to concurrent edits. Please retry.');
     }
 
     case 'delete_note': {
@@ -1059,25 +1168,36 @@ async function callMcpTool(
         .first<RawNoteRow>();
       if (!existing) return toolError(`Note not found: ${noteId}`);
 
+      const safeFolderId = await resolveValidFolderId(db, existing.folder_id);
       const now = Date.now();
       const [, , updatedRes] = await db.batch([
         db.prepare('UPDATE sync_counter SET current_seq = current_seq + 1 WHERE id = 1'),
         db
           .prepare(
             `UPDATE notes
-             SET deleted_at = NULL, updated_at = ?,
+             SET deleted_at = NULL, folder_id = ?, updated_at = ?,
                  sync_seq = (SELECT current_seq FROM sync_counter WHERE id = 1)
              WHERE id = ?`,
           )
-          .bind(now, noteId),
+          .bind(safeFolderId, now, noteId),
         db.prepare('SELECT * FROM notes WHERE id = ?').bind(noteId),
       ]);
 
       const updated = updatedRes.results?.[0] as unknown as RawNoteRow;
+      if (updated) {
+        await syncNoteLinksForNote(
+          db,
+          updated.id,
+          updated.title,
+          updated.content_md,
+          updated.folder_id,
+        );
+      }
       return toolOk({
         restored: true,
         note_id: updated.id,
         title: updated.title,
+        folder_id: updated.folder_id,
         sync_seq: updated.sync_seq,
       });
     }
@@ -1091,7 +1211,7 @@ async function callMcpTool(
           `SELECT id, note_id, title, content_md, version, created_at
            FROM note_revisions
            WHERE note_id = ?
-           ORDER BY created_at DESC
+           ORDER BY created_at DESC, version DESC, id DESC
            LIMIT ?`,
         )
         .bind(noteId, MAX_REVISIONS_PER_NOTE)
@@ -1118,22 +1238,42 @@ async function callMcpTool(
       }>;
       const pathMap = buildFolderPathMap(folders);
 
-      const mapped = folders.map((f) => {
-        const subtree = collectDescendantFolderIds(folders, f.id);
-        const directCount = activeNotes.filter((n) => n.folder_id === f.id).length;
-        const totalCount = activeNotes.filter(
-          (n) => n.folder_id !== null && subtree.has(n.folder_id),
-        ).length;
-        return {
-          id: f.id,
-          name: f.name,
-          parent_id: f.parent_id,
-          path: pathMap.get(f.id) ?? f.name,
-          sort_order: f.sort_order,
-          direct_note_count: directCount,
-          total_note_count: totalCount,
-        };
-      });
+      // O(F + N) direct and recursive note counts
+      const directCounts = new Map<string, number>();
+      for (const n of activeNotes) {
+        if (n.folder_id) {
+          directCounts.set(n.folder_id, (directCounts.get(n.folder_id) ?? 0) + 1);
+        }
+      }
+      const childrenMap = new Map<string, string[]>();
+      for (const f of folders) {
+        if (!f.parent_id) continue;
+        const list = childrenMap.get(f.parent_id);
+        if (list) list.push(f.id);
+        else childrenMap.set(f.parent_id, [f.id]);
+      }
+      const totalMemo = new Map<string, number>();
+      const computeTotal = (id: string, visiting = new Set<string>()): number => {
+        if (totalMemo.has(id)) return totalMemo.get(id)!;
+        if (visiting.has(id)) return 0;
+        visiting.add(id);
+        let total = directCounts.get(id) ?? 0;
+        for (const childId of childrenMap.get(id) ?? []) {
+          total += computeTotal(childId, visiting);
+        }
+        totalMemo.set(id, total);
+        return total;
+      };
+
+      const mapped = folders.map((f) => ({
+        id: f.id,
+        name: f.name,
+        parent_id: f.parent_id,
+        path: pathMap.get(f.id) ?? f.name,
+        sort_order: f.sort_order,
+        direct_note_count: directCounts.get(f.id) ?? 0,
+        total_note_count: computeTotal(f.id),
+      }));
 
       return toolOk({ count: mapped.length, folders: mapped });
     }
@@ -1143,11 +1283,19 @@ async function callMcpTool(
       const name = rawName.trim().slice(0, 120);
       if (!name) return toolError('name is required');
 
-      const parentId = await resolveValidFolderId(
-        db,
-        typeof args.parent_id === 'string' ? args.parent_id : null,
-      );
-      const sortOrder = typeof args.sort_order === 'number' ? args.sort_order : 0;
+      const explicitParentId =
+        typeof args.parent_id === 'string' && args.parent_id.trim()
+          ? args.parent_id.trim()
+          : null;
+      const parentId = await resolveValidFolderId(db, explicitParentId);
+      if (explicitParentId && !parentId) {
+        return toolError(`Parent folder not found: ${explicitParentId}`);
+      }
+
+      const sortOrder =
+        typeof args.sort_order === 'number' && Number.isFinite(args.sort_order)
+          ? args.sort_order
+          : 0;
       const now = Date.now();
       const id = crypto.randomUUID();
 
@@ -1182,17 +1330,26 @@ async function callMcpTool(
           : existing.name;
       let nextParentId = existing.parent_id;
       if (args.parent_id !== undefined) {
-        const candidate = await resolveValidFolderId(
-          db,
-          typeof args.parent_id === 'string' ? args.parent_id : null,
-        );
-        if (candidate && (await isDescendantFolder(db, folderId, candidate))) {
-          return toolError('Cannot move a folder into itself or one of its descendants');
+        if (args.parent_id === null) {
+          nextParentId = null;
+        } else if (typeof args.parent_id === 'string' && args.parent_id.trim()) {
+          const explicitParentId = args.parent_id.trim();
+          const candidate = await resolveValidFolderId(db, explicitParentId);
+          if (!candidate) {
+            return toolError(`Parent folder not found: ${explicitParentId}`);
+          }
+          if (await isDescendantFolder(db, folderId, candidate)) {
+            return toolError('Cannot move a folder into itself or one of its descendants');
+          }
+          nextParentId = candidate;
+        } else {
+          nextParentId = null;
         }
-        nextParentId = candidate;
       }
       const nextSortOrder =
-        typeof args.sort_order === 'number' ? args.sort_order : existing.sort_order;
+        typeof args.sort_order === 'number' && Number.isFinite(args.sort_order)
+          ? args.sort_order
+          : existing.sort_order;
       const now = Date.now();
 
       const [, , updatedRes] = await db.batch([
@@ -1277,7 +1434,7 @@ async function callMcpTool(
         );
       }
 
-      await db.batch(statements);
+      await executeChunkedBatch(db, statements, DEFAULT_D1_BATCH_CHUNK_SIZE);
       return toolOk({
         deleted: true,
         folder_id: folderId,
@@ -1325,26 +1482,38 @@ async function callMcpTool(
       const includeTimestamp = args.include_timestamp !== false;
       const wibTime = includeTimestamp ? formatWibTime() : undefined;
 
-      const daily = await findOrCreateDailyNote(db, { dateStr: dateArg, autoCreate: true });
-      if (!daily.note) {
-        return toolError('Failed to locate or create daily note');
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const daily = await findOrCreateDailyNote(db, { dateStr: dateArg, autoCreate: true });
+        if (!daily.note) {
+          return toolError('Failed to locate or create daily note');
+        }
+
+        const nextMd = insertIntoDailyNoteSection(daily.note.content_md, entry, section, wibTime);
+        const updateRes = await callMcpTool(
+          env,
+          'update_note',
+          {
+            note_id: daily.note.id,
+            content_md: nextMd,
+            expected_version: daily.note.version,
+          },
+          mcpScopes,
+        );
+        if (!updateRes.isError) {
+          return toolOk({
+            appended: true,
+            date: daily.date,
+            section: section || 'Inbox / Ide Cepat',
+            timestamp_wib: wibTime ?? null,
+            note_id: daily.note.id,
+            title: daily.note.title,
+          });
+        }
+        if (!updateRes.content[0]?.text.includes('Version conflict') || attempt === 2) {
+          return updateRes;
+        }
       }
-
-      const nextMd = insertIntoDailyNoteSection(daily.note.content_md, entry, section, wibTime);
-      const updateRes = await callMcpTool(env, 'update_note', {
-        note_id: daily.note.id,
-        content_md: nextMd,
-      });
-      if (updateRes.isError) return updateRes;
-
-      return toolOk({
-        appended: true,
-        date: daily.date,
-        section: section || 'Inbox / Ide Cepat',
-        timestamp_wib: wibTime ?? null,
-        note_id: daily.note.id,
-        title: daily.note.title,
-      });
+      return toolError('Failed to append to daily note due to concurrent edits. Please retry.');
     }
 
     case 'get_recent_daily_notes': {
@@ -1356,7 +1525,7 @@ async function callMcpTool(
           `SELECT id, folder_id, title, content_md, tags, version, updated_at
            FROM notes
            WHERE deleted_at IS NULL
-             AND title GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*'
+             AND TRIM(title) GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
            ORDER BY title DESC
            LIMIT ?`,
         )
@@ -1400,21 +1569,68 @@ async function callMcpTool(
     case 'find_orphan_notes': {
       const limitRaw = typeof args.limit === 'number' ? args.limit : 30;
       const limit = Math.min(Math.max(Math.floor(limitRaw), 1), 100);
-      const graph = await buildKnowledgeGraph(db);
-      const orphans = graph.nodes
-        .filter((n) => !n.is_ghost && n.link_count === 0)
-        .slice(0, limit)
-        .map((n) => ({
+
+      const [foldersRes, countRes, orphanRowsRes] = await db.batch([
+        db.prepare(
+          'SELECT id, name, parent_id, sort_order, sync_seq, created_at, updated_at, deleted_at FROM folders WHERE deleted_at IS NULL',
+        ),
+        db.prepare(
+          `SELECT COUNT(*) AS total
+           FROM notes n
+           WHERE n.deleted_at IS NULL
+             AND NOT EXISTS (
+               SELECT 1 FROM note_links l
+               WHERE l.source_note_id = n.id
+                  OR l.target_note_id = n.id
+                  OR (l.target_note_id IS NULL AND l.target_norm = LOWER(TRIM(n.title)))
+             )`,
+        ),
+        db
+          .prepare(
+            `SELECT id, folder_id, title, SUBSTR(content_md, 1, 600) AS content_md, tags, updated_at
+             FROM notes n
+             WHERE n.deleted_at IS NULL
+               AND NOT EXISTS (
+                 SELECT 1 FROM note_links l
+                 WHERE l.source_note_id = n.id
+                    OR l.target_note_id = n.id
+                    OR (l.target_note_id IS NULL AND l.target_norm = LOWER(TRIM(n.title)))
+               )
+             ORDER BY n.updated_at DESC
+             LIMIT ?`,
+          )
+          .bind(limit),
+      ]);
+
+      const folders = (foldersRes.results ?? []) as unknown as RawFolderRow[];
+      const folderPaths = buildFolderPathMap(folders);
+      const totalOrphans = Number(
+        (countRes.results?.[0] as { total?: number } | undefined)?.total ?? 0,
+      );
+      const orphanRows = (orphanRowsRes.results ?? []) as unknown as Array<{
+        id: string;
+        folder_id: string | null;
+        title: string;
+        content_md: string;
+        tags: string;
+        updated_at: number;
+      }>;
+
+      const orphans = orphanRows.map((n) => {
+        const folderPath = n.folder_id ? folderPaths.get(n.folder_id) ?? '' : '';
+        return {
           id: n.id,
           title: n.title,
-          folder_path: n.folder_path,
-          para_category: n.para_category,
-          tags: n.tags,
-          excerpt: n.excerpt,
+          folder_path: folderPath,
+          para_category: classifyParaCategory(folderPath, n.title),
+          tags: parseTags(n.tags),
+          excerpt: buildNoteExcerpt(n.content_md, 140),
           updated_at: n.updated_at,
-        }));
+        };
+      });
+
       return toolOk({
-        total_orphans: graph.stats.orphan_count,
+        total_orphans: totalOrphans,
         returned: orphans.length,
         orphans,
       });
@@ -1494,12 +1710,17 @@ async function readMcpResource(env: Env, uri: string) {
 
   const noteMatch = uri.match(/^mynotes:\/\/notes\/([^/?#]+)$/);
   if (noteMatch) {
-    const noteId = decodeURIComponent(noteMatch[1]);
+    let noteId: string;
+    try {
+      noteId = decodeURIComponent(noteMatch[1]);
+    } catch {
+      throw new McpUserError('Invalid resource URI encoding');
+    }
     const row = await env.DB.prepare('SELECT * FROM notes WHERE id = ?')
       .bind(noteId)
       .first<RawNoteRow>();
     if (!row) {
-      throw new Error(`Note not found: ${noteId}`);
+      throw new McpUserError(`Note not found: ${noteId}`);
     }
     const tags = parseTags(row.tags);
     const frontmatter = [
@@ -1524,13 +1745,22 @@ async function readMcpResource(env: Env, uri: string) {
     };
   }
 
-  throw new Error(`Unknown resource URI: ${uri}`);
+  throw new McpUserError(`Unknown resource URI: ${uri}`);
 }
 
 async function handleJsonRpcMessage(
   env: Env,
   req: JsonRpcRequest,
+  mcpScopes?: string[],
 ): Promise<JsonRpcResponse | null> {
+  if (!req || typeof req !== 'object' || Array.isArray(req)) {
+    return {
+      jsonrpc: '2.0',
+      id: null,
+      error: { code: -32600, message: 'Invalid JSON-RPC 2.0 request' },
+    };
+  }
+
   const isNotification = req.id === undefined;
   const id = req.id ?? null;
 
@@ -1595,7 +1825,7 @@ async function handleJsonRpcMessage(
             error: { code: -32602, message: 'Invalid params: tool name is required' },
           };
         }
-        const result = await callMcpTool(env, toolName, toolArgs);
+        const result = await callMcpTool(env, toolName, toolArgs, mcpScopes);
         return { jsonrpc: '2.0', id, result };
       }
 
@@ -1646,12 +1876,20 @@ async function handleJsonRpcMessage(
     }
   } catch (err) {
     if (isNotification) return null;
+    if (err instanceof McpUserError) {
+      return {
+        jsonrpc: '2.0',
+        id,
+        error: { code: -32602, message: err.message },
+      };
+    }
+    console.error('[MyNotes MCP Error]', err);
     return {
       jsonrpc: '2.0',
       id,
       error: {
         code: -32603,
-        message: err instanceof Error ? err.message : 'Internal MCP error',
+        message: 'Internal MCP error',
       },
     };
   }
@@ -1718,6 +1956,8 @@ export async function handleMcpRequest(
     );
   }
 
+  const mcpScopes = c.get('mcpScopes');
+
   // Handle JSON-RPC batch array
   if (Array.isArray(body)) {
     if (body.length === 0) {
@@ -1730,9 +1970,30 @@ export async function handleMcpRequest(
         400,
       );
     }
+    if (body.length > MAX_JSON_RPC_BATCH_SIZE) {
+      return c.json(
+        {
+          jsonrpc: '2.0',
+          error: {
+            code: -32600,
+            message: `Invalid Request: JSON-RPC batch exceeds max size of ${MAX_JSON_RPC_BATCH_SIZE}`,
+          },
+          id: null,
+        },
+        400,
+      );
+    }
     const responses: JsonRpcResponse[] = [];
     for (const entry of body) {
-      const res = await handleJsonRpcMessage(c.env, entry as JsonRpcRequest);
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+        responses.push({
+          jsonrpc: '2.0',
+          id: null,
+          error: { code: -32600, message: 'Invalid Request' },
+        });
+        continue;
+      }
+      const res = await handleJsonRpcMessage(c.env, entry as JsonRpcRequest, mcpScopes);
       if (res) responses.push(res);
     }
     if (responses.length === 0) {
@@ -1752,7 +2013,7 @@ export async function handleMcpRequest(
     );
   }
 
-  const response = await handleJsonRpcMessage(c.env, body as JsonRpcRequest);
+  const response = await handleJsonRpcMessage(c.env, body as JsonRpcRequest, mcpScopes);
   if (!response) {
     return c.body(null, 202);
   }

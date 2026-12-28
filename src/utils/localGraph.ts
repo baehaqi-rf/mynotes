@@ -7,10 +7,129 @@ import {
   buildNoteExcerpt,
   classifyParaCategory,
   extractWikilinks,
+  fuzzyWikiKey,
   normalizeWikiKey,
-  resolveWikiLinkTarget,
+  type ExtractedWikiLink,
+  type NoteResolutionCandidate,
 } from '@shared/wikilinks';
 import type { LocalFolder, LocalNote } from '@/db/dexie';
+
+interface CachedNoteExtract {
+  updatedAt: number;
+  contentLength: number;
+  links: ExtractedWikiLink[];
+  excerpt: string;
+}
+
+const noteExtractCache = new Map<string, CachedNoteExtract>();
+const MAX_EXTRACT_CACHE_SIZE = 2000;
+
+function getCachedNoteExtract(note: LocalNote): CachedNoteExtract {
+  const contentLength = note.content_md.length;
+  const cached = noteExtractCache.get(note.id);
+  if (cached && cached.updatedAt === note.updated_at && cached.contentLength === contentLength) {
+    return cached;
+  }
+
+  if (noteExtractCache.size >= MAX_EXTRACT_CACHE_SIZE) {
+    const oldestKey = noteExtractCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      noteExtractCache.delete(oldestKey);
+    }
+  }
+
+  const entry: CachedNoteExtract = {
+    updatedAt: note.updated_at,
+    contentLength,
+    links: extractWikilinks(note.content_md),
+    excerpt: buildNoteExcerpt(note.content_md, 140),
+  };
+  noteExtractCache.set(note.id, entry);
+  return entry;
+}
+
+function pushCandidate(
+  map: Map<string, NoteResolutionCandidate[]>,
+  key: string,
+  candidate: NoteResolutionCandidate,
+): void {
+  if (!key) return;
+  const existing = map.get(key);
+  if (existing) {
+    existing.push(candidate);
+  } else {
+    map.set(key, [candidate]);
+  }
+}
+
+function buildResolutionIndex(candidates: NoteResolutionCandidate[]) {
+  const byFullPath = new Map<string, NoteResolutionCandidate[]>();
+  const byPathSuffix = new Map<string, NoteResolutionCandidate[]>();
+  const byNormTitle = new Map<string, NoteResolutionCandidate[]>();
+  const byFuzzyTitle = new Map<string, NoteResolutionCandidate[]>();
+
+  for (const c of candidates) {
+    const normTitle = normalizeWikiKey(c.title);
+    pushCandidate(byNormTitle, normTitle, c);
+
+    const fuzzy = fuzzyWikiKey(c.title);
+    if (fuzzy.length >= 2) {
+      pushCandidate(byFuzzyTitle, fuzzy, c);
+    }
+
+    const fullPath = c.folder_path
+      ? normalizeWikiKey(`${c.folder_path}/${c.title}`)
+      : normTitle;
+    pushCandidate(byFullPath, fullPath, c);
+
+    if (fullPath.includes('/')) {
+      const parts = fullPath.split('/');
+      // Index every trailing suffix segment (e.g. "folder/title", "sub/folder/title")
+      for (let i = 1; i < parts.length - 1; i++) {
+        pushCandidate(byPathSuffix, parts.slice(i).join('/'), c);
+      }
+    }
+  }
+
+  return (target: string, sourceFolderId?: string | null): NoteResolutionCandidate | null => {
+    const norm = normalizeWikiKey(target);
+    if (!norm) return null;
+
+    // 1. Folder-path disambiguation if target contains `/`
+    if (norm.includes('/')) {
+      const exactPath = byFullPath.get(norm);
+      if (exactPath && exactPath.length > 0) return exactPath[0];
+      const suffixPath = byPathSuffix.get(norm);
+      if (suffixPath && suffixPath.length > 0) return suffixPath[0];
+    }
+
+    // 2. Exact normalized title match
+    const exactMatches = byNormTitle.get(norm);
+    if (exactMatches && exactMatches.length > 0) {
+      if (exactMatches.length === 1) return exactMatches[0];
+      if (sourceFolderId) {
+        const sameFolder = exactMatches.find((c) => c.folder_id === sourceFolderId);
+        if (sameFolder) return sameFolder;
+      }
+      return exactMatches[0];
+    }
+
+    // 3. Fuzzy punctuation-insensitive fallback
+    const fuzzy = fuzzyWikiKey(target);
+    if (fuzzy.length >= 2) {
+      const fuzzyMatches = byFuzzyTitle.get(fuzzy);
+      if (fuzzyMatches && fuzzyMatches.length > 0) {
+        if (fuzzyMatches.length === 1) return fuzzyMatches[0];
+        if (sourceFolderId) {
+          const sameFolder = fuzzyMatches.find((c) => c.folder_id === sourceFolderId);
+          if (sameFolder) return sameFolder;
+        }
+      }
+    }
+
+    return null;
+  };
+}
 
 export function buildLocalFolderPathMap(folders: LocalFolder[]): Map<string, string> {
   const byId = new Map<string, LocalFolder>();
@@ -44,13 +163,20 @@ export function buildHybridKnowledgeGraph(
   serverGraph: KnowledgeGraphResponse | null,
 ): KnowledgeGraphResponse {
   const activeNotes = notes.filter((n) => n.deleted_at === null);
-  const activeIdSet = new Set(activeNotes.map((n) => n.id));
-  const candidates = activeNotes.map((n) => ({
-    id: n.id,
-    title: n.title,
-    folder_id: n.folder_id,
-    folder_path: n.folder_id ? folderPaths.get(n.folder_id) ?? '' : '',
-  }));
+  const activeIdSet = new Set<string>();
+  const activeNoteById = new Map<string, LocalNote>();
+  const candidates: NoteResolutionCandidate[] = [];
+  for (const n of activeNotes) {
+    activeIdSet.add(n.id);
+    activeNoteById.set(n.id, n);
+    candidates.push({
+      id: n.id,
+      title: n.title,
+      folder_id: n.folder_id,
+      folder_path: n.folder_id ? folderPaths.get(n.folder_id) ?? '' : '',
+    });
+  }
+  const resolveTarget = buildResolutionIndex(candidates);
 
   const serverNodeById = new Map<string, GraphNode>();
   if (serverGraph) {
@@ -102,12 +228,14 @@ export function buildHybridKnowledgeGraph(
 
   // Track notes whose content is loaded locally so we compute fresh 0ms edges for them
   const locallyParsedIds = new Set<string>();
+  const localExcerptById = new Map<string, string>();
   for (const note of activeNotes) {
     if (!note.is_content_loaded) continue;
     locallyParsedIds.add(note.id);
-    const links = extractWikilinks(note.content_md);
-    for (const link of links) {
-      const resolved = resolveWikiLinkTarget(link.target, candidates, note.folder_id);
+    const extract = getCachedNoteExtract(note);
+    localExcerptById.set(note.id, extract.excerpt);
+    for (const link of extract.links) {
+      const resolved = resolveTarget(link.target, note.folder_id);
       if (resolved) {
         addEdge(note.id, resolved.id, link.alias ?? undefined, link.contextSnippet);
       } else {
@@ -117,16 +245,26 @@ export function buildHybridKnowledgeGraph(
     }
   }
 
-  // Fill in server edges for notes that haven't been lazy-loaded locally yet
+  // Fill in server edges for notes that haven't been lazy-loaded locally yet,
+  // re-resolving ghost:: targets against newly created local notes to prevent duplicate nodes.
   if (serverGraph) {
     for (const edge of serverGraph.edges) {
       if (edge.type !== 'wikilink') continue;
       if (locallyParsedIds.has(edge.source)) continue;
       if (!activeIdSet.has(edge.source)) continue;
-      const ghostNode = edge.target.startsWith('ghost::')
-        ? serverNodeById.get(edge.target)
-        : undefined;
-      addEdge(edge.source, edge.target, edge.label, edge.context, ghostNode?.title);
+      if (edge.target.startsWith('ghost::')) {
+        const ghostNode = serverNodeById.get(edge.target);
+        const ghostTarget = ghostNode?.title || edge.target.slice('ghost::'.length);
+        const sourceNote = activeNoteById.get(edge.source);
+        const resolved = resolveTarget(ghostTarget, sourceNote?.folder_id ?? null);
+        if (resolved) {
+          addEdge(edge.source, resolved.id, edge.label, edge.context);
+          continue;
+        }
+        addEdge(edge.source, edge.target, edge.label, edge.context, ghostNode?.title);
+        continue;
+      }
+      addEdge(edge.source, edge.target, edge.label, edge.context);
     }
   }
 
@@ -134,7 +272,7 @@ export function buildHybridKnowledgeGraph(
     const folderPath = n.folder_id ? folderPaths.get(n.folder_id) ?? '' : '';
     const serverNode = serverNodeById.get(n.id);
     const excerpt = n.is_content_loaded
-      ? buildNoteExcerpt(n.content_md, 140)
+      ? localExcerptById.get(n.id) ?? ''
       : serverNode?.excerpt ?? '';
     return {
       id: n.id,

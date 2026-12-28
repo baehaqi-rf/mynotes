@@ -1,6 +1,25 @@
 import type { Context, Next } from 'hono';
-import { verifyCloudflareAccessJwt } from '../middleware/auth';
+import {
+  extractAccessJwtFromRequest,
+  isLocalDevBypassAllowed,
+  validateCsrfForCookieRequest,
+  verifyCloudflareAccessJwt,
+} from '../middleware/auth';
 import type { AuthVariables, Env } from '../types';
+
+export const ALLOWED_MCP_SCOPES = ['notes:read', 'notes:write'] as const;
+const ALLOWED_MCP_SCOPE_SET = new Set<string>(ALLOWED_MCP_SCOPES);
+
+export function parseMcpScopes(raw: string | null | undefined): string[] {
+  if (!raw || typeof raw !== 'string') return [];
+  const seen = new Set<string>();
+  for (const part of raw.trim().split(/\s+/)) {
+    if (ALLOWED_MCP_SCOPE_SET.has(part)) {
+      seen.add(part);
+    }
+  }
+  return Array.from(seen);
+}
 
 /**
  * Constant-time token comparison using SHA-256 digests so token length and bytes
@@ -37,24 +56,6 @@ function extractBearerToken(request: Request): string | null {
   return null;
 }
 
-function extractAccessJwt(request: Request): string | null {
-  const headerToken = request.headers.get('Cf-Access-Jwt-Assertion');
-  if (headerToken && headerToken.trim().length > 0) {
-    return headerToken.trim();
-  }
-  const cookieHeader = request.headers.get('Cookie');
-  if (cookieHeader) {
-    for (const cookie of cookieHeader.split(';')) {
-      const [rawName, ...rest] = cookie.trim().split('=');
-      if (rawName === 'CF_Authorization') {
-        const value = rest.join('=').trim();
-        if (value) return value;
-      }
-    }
-  }
-  return null;
-}
-
 async function sha256Hex(value: string): Promise<string> {
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value));
   return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
@@ -71,11 +72,28 @@ function buildWwwAuthenticate(requestUrl: string, error?: string): string {
   return `Bearer ${parts.join(', ')}`;
 }
 
+function setMcpAuthCorsHeaders(c: Context) {
+  const origin = c.req.header('Origin');
+  if (origin) {
+    c.header('Access-Control-Allow-Origin', origin);
+    c.header('Vary', 'Origin');
+  } else {
+    c.header('Access-Control-Allow-Origin', '*');
+  }
+  c.header('Access-Control-Allow-Methods', 'POST, DELETE, OPTIONS');
+  c.header(
+    'Access-Control-Allow-Headers',
+    'Content-Type, Accept, Authorization, X-API-Key, Mcp-Session-Id, Mcp-Protocol-Version',
+  );
+  c.header('Access-Control-Expose-Headers', 'WWW-Authenticate, Mcp-Session-Id');
+  c.header('Cache-Control', 'no-store');
+}
+
 /**
  * Authenticates requests to `/mcp` using either:
- * 1. `Authorization: Bearer <MCP_API_KEY>` (or `X-API-Key`) verified in constant time,
- * 2. A valid, non-expired OAuth 2.1 access token stored hashed in D1 (`oauth_tokens`), OR
- * 3. A valid Cloudflare Access JWT for `OWNER_EMAIL`.
+ * 1. `Authorization: Bearer <MCP_API_KEY>` (or `X-API-Key`) verified in constant time (full access),
+ * 2. A valid, non-expired OAuth 2.1 access token stored hashed in D1 (`oauth_tokens`, scoped via `mcpScopes`), OR
+ * 3. A valid Cloudflare Access JWT for `OWNER_EMAIL` (with CSRF check when cookie-authenticated).
  * Fails closed and advertises RFC 9728 `resource_metadata` for OAuth auto-discovery.
  */
 export async function mcpAuthMiddleware(
@@ -90,7 +108,7 @@ export async function mcpAuthMiddleware(
 
   const env = c.env;
 
-  if (env.DEV_BYPASS_AUTH === 'true') {
+  if (isLocalDevBypassAllowed(env, c.req.url)) {
     c.set('userEmail', env.OWNER_EMAIL || 'local@dev.mynotes');
     await next();
     return;
@@ -100,32 +118,37 @@ export async function mcpAuthMiddleware(
   const expectedKey = env.MCP_API_KEY?.trim();
 
   if (providedToken) {
-    // 1. Static owner MCP_API_KEY (constant-time SHA-256 check)
+    // 1. Static owner MCP_API_KEY (constant-time SHA-256 check) — full access (mcpScopes left undefined)
     if (expectedKey && (await timingSafeTokenEqual(providedToken, expectedKey))) {
       c.set('userEmail', env.OWNER_EMAIL || 'mcp-owner');
       await next();
       return;
     }
 
-    // 2. OAuth 2.1 access token (for Gemini Connected Apps, Claude, etc.)
+    // 2. OAuth 2.1 access token (for Gemini Connected Apps, Claude, etc.) — propagates allowed scopes
     if (providedToken.startsWith('mynotes_at_')) {
       try {
         const tokenHash = await sha256Hex(providedToken);
         const row = await env.DB.prepare(
-          'SELECT id, access_expires_at FROM oauth_tokens WHERE access_token_hash = ?',
+          'SELECT id, access_expires_at, scope FROM oauth_tokens WHERE access_token_hash = ?',
         )
           .bind(tokenHash)
-          .first<{ id: string; access_expires_at: number }>();
+          .first<{ id: string; access_expires_at: number; scope?: string }>();
         if (row && row.access_expires_at > Date.now()) {
-          c.set('userEmail', env.OWNER_EMAIL || 'mcp-oauth');
-          await next();
-          return;
+          const scopes = parseMcpScopes(row.scope);
+          if (scopes.length > 0) {
+            c.set('mcpScopes', scopes);
+            c.set('userEmail', env.OWNER_EMAIL || 'mcp-oauth');
+            await next();
+            return;
+          }
         }
       } catch {
         // Fall through to 401 if table not migrated or query fails
       }
     }
 
+    setMcpAuthCorsHeaders(c);
     c.header('WWW-Authenticate', buildWwwAuthenticate(c.req.url, 'invalid_token'));
     return c.json(
       {
@@ -137,16 +160,30 @@ export async function mcpAuthMiddleware(
     );
   }
 
-  // 3. Fallback: valid Cloudflare Access JWT if present
-  const accessJwt = extractAccessJwt(c.req.raw);
-  if (accessJwt && env.CF_ACCESS_TEAM_DOMAIN && env.CF_ACCESS_AUD && env.OWNER_EMAIL) {
+  // 3. Fallback: valid Cloudflare Access JWT if present (full access; CSRF-checked when via cookie)
+  const extracted = extractAccessJwtFromRequest(c.req.raw);
+  if (extracted && env.CF_ACCESS_TEAM_DOMAIN && env.CF_ACCESS_AUD && env.OWNER_EMAIL) {
     const result = await verifyCloudflareAccessJwt({
-      token: accessJwt,
+      token: extracted.token,
       teamDomain: env.CF_ACCESS_TEAM_DOMAIN,
       expectedAud: env.CF_ACCESS_AUD,
       expectedEmail: env.OWNER_EMAIL,
     });
     if (result.valid) {
+      if (extracted.source === 'cookie') {
+        const csrf = validateCsrfForCookieRequest(c.req.raw, c.req.path);
+        if (!csrf.valid) {
+          setMcpAuthCorsHeaders(c);
+          return c.json(
+            {
+              jsonrpc: '2.0',
+              error: { code: -32003, message: `Forbidden: ${csrf.reason}` },
+              id: null,
+            },
+            403,
+          );
+        }
+      }
       c.set('userEmail', result.email!);
       await next();
       return;
@@ -154,6 +191,7 @@ export async function mcpAuthMiddleware(
   }
 
   if (!expectedKey) {
+    setMcpAuthCorsHeaders(c);
     return c.json(
       {
         jsonrpc: '2.0',
@@ -167,6 +205,7 @@ export async function mcpAuthMiddleware(
     );
   }
 
+  setMcpAuthCorsHeaders(c);
   c.header('WWW-Authenticate', buildWwwAuthenticate(c.req.url));
   return c.json(
     {

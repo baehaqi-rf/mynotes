@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import {
   AlertTriangle,
@@ -22,6 +22,7 @@ import {
   buildDailyNoteTemplate,
   DAILY_NOTES_FOLDER_NAME,
   formatWibDate,
+  linkFirstUnlinkedMentionOutsideCode,
   PARA_FOLDER_NAMES,
   resolveWikiLinkTarget,
 } from '@shared/wikilinks';
@@ -29,20 +30,32 @@ import { db, type LocalFolder, type LocalNote } from '@/db/dexie';
 import { apiClient } from '@/sync/apiClient';
 import { syncEngine, type SyncStateSnapshot } from '@/sync/syncEngine';
 import { NoteEditor } from '@/editor/NoteEditor';
-import { parseMarkdownToTiptapHtml } from '@/editor/markdownSerializer';
 import { Sidebar, type SidebarFilter, type ThemePreference } from '@/components/Sidebar';
-import { CommandPaletteModal } from '@/components/CommandPaletteModal';
-import { RevisionHistoryModal } from '@/components/RevisionHistoryModal';
-import { ConflictModal } from '@/components/ConflictModal';
-import { LockWipeModal } from '@/components/LockWipeModal';
-import { RightInspectorPanel } from '@/components/RightInspectorPanel';
-import { FullNeuralMapModal } from '@/components/FullNeuralMapModal';
 import {
   buildFolderSelectOptions,
   getDescendantFolderIds,
   wouldCreateFolderCycle,
 } from '@/utils/folderTree';
 import { buildHybridKnowledgeGraph, buildLocalFolderPathMap } from '@/utils/localGraph';
+
+const RightInspectorPanel = lazy(() =>
+  import('@/components/RightInspectorPanel').then((m) => ({ default: m.RightInspectorPanel })),
+);
+const FullNeuralMapModal = lazy(() =>
+  import('@/components/FullNeuralMapModal').then((m) => ({ default: m.FullNeuralMapModal })),
+);
+const CommandPaletteModal = lazy(() =>
+  import('@/components/CommandPaletteModal').then((m) => ({ default: m.CommandPaletteModal })),
+);
+const RevisionHistoryModal = lazy(() =>
+  import('@/components/RevisionHistoryModal').then((m) => ({ default: m.RevisionHistoryModal })),
+);
+const ConflictModal = lazy(() =>
+  import('@/components/ConflictModal').then((m) => ({ default: m.ConflictModal })),
+);
+const LockWipeModal = lazy(() =>
+  import('@/components/LockWipeModal').then((m) => ({ default: m.LockWipeModal })),
+);
 
 const THEME_STORAGE_KEY = 'mynotes-theme-pref';
 
@@ -69,17 +82,47 @@ export function App() {
     typeof window !== 'undefined' ? window.innerWidth >= 1280 : false,
   );
   const [neuralMapOpen, setNeuralMapOpen] = useState(false);
+  const [neuralMapMounted, setNeuralMapMounted] = useState(false);
   const [serverGraph, setServerGraph] = useState<KnowledgeGraphResponse | null>(null);
   const [noteLinks, setNoteLinks] = useState<NoteLinksResponse | null>(null);
+  const [noteLinksStatus, setNoteLinksStatus] = useState<'loading' | 'ready' | 'offline' | 'error'>(
+    'ready',
+  );
   const scrollToHeadingRef = useRef<((headingIndex: number) => void) | null>(null);
+  const dailyNoteOpeningRef = useRef(false);
+  const paraScaffoldingRef = useRef(false);
+  const noteLinksReqSeqRef = useRef(0);
+  const noteLinksAbortRef = useRef<AbortController | null>(null);
+  const lastGraphSyncAtRef = useRef<number | null>(null);
+  const wasOfflineRef = useRef(syncState.status === 'offline');
   const [filter, setFilter] = useState<SidebarFilter>({ kind: 'all' });
   const [activeNoteId, setActiveNoteId] = useState<string | null>(null);
   const [contentLoadFailedId, setContentLoadFailedId] = useState<string | null>(null);
   const [rawMode, setRawMode] = useState(false);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const [commandPaletteMounted, setCommandPaletteMounted] = useState(false);
   const [revisionsOpen, setRevisionsOpen] = useState(false);
+  const [revisionsMounted, setRevisionsMounted] = useState(false);
   const [lockWipeOpen, setLockWipeOpen] = useState(false);
+  const [lockWipeMounted, setLockWipeMounted] = useState(false);
+  const [conflictMounted, setConflictMounted] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (neuralMapOpen) setNeuralMapMounted(true);
+  }, [neuralMapOpen]);
+  useEffect(() => {
+    if (commandPaletteOpen) setCommandPaletteMounted(true);
+  }, [commandPaletteOpen]);
+  useEffect(() => {
+    if (revisionsOpen) setRevisionsMounted(true);
+  }, [revisionsOpen]);
+  useEffect(() => {
+    if (lockWipeOpen) setLockWipeMounted(true);
+  }, [lockWipeOpen]);
+  useEffect(() => {
+    if (syncState.conflict) setConflictMounted(true);
+  }, [syncState.conflict]);
   const [theme, setTheme] = useState<ThemePreference>(() => {
     try {
       const saved = localStorage.getItem(THEME_STORAGE_KEY);
@@ -121,6 +164,7 @@ export function App() {
     void syncEngine.start();
     return () => {
       unsub();
+      noteLinksAbortRef.current?.abort();
       syncEngine.stop();
     };
   }, []);
@@ -154,15 +198,22 @@ export function App() {
     const target = notes.find((n) => n.id === activeNoteId);
     if (!target) return;
     if (target.is_content_loaded) {
+      wasOfflineRef.current = syncState.status === 'offline';
       setContentLoadFailedId((prev) => (prev === activeNoteId ? null : prev));
       return;
     }
     if (syncState.status === 'offline') {
+      wasOfflineRef.current = true;
       setContentLoadFailedId(activeNoteId);
       return;
     }
+    const cameBackOnline = wasOfflineRef.current;
+    wasOfflineRef.current = false;
+    if (!cameBackOnline && contentLoadFailedId === activeNoteId) {
+      return;
+    }
     void loadActiveNoteContent(activeNoteId);
-  }, [activeNoteId, notes, syncState.status, loadActiveNoteContent]);
+  }, [activeNoteId, notes, syncState.status, contentLoadFailedId, loadActiveNoteContent]);
 
   // Flush pending edits cleanly before switching away from a note
   const handleSelectNote = useCallback(
@@ -380,19 +431,7 @@ export function App() {
         is_pinned?: boolean;
       },
     ) => {
-      const current = await db.notes.get(noteId);
-      if (!current) return;
-
-      const updated: LocalNote = {
-        ...current,
-        ...patch,
-        updated_at: Date.now(),
-        is_content_loaded:
-          patch.content_json !== undefined || patch.content_md !== undefined
-            ? true
-            : current.is_content_loaded,
-      };
-      await syncEngine.saveNoteLocal(updated, 'update');
+      await syncEngine.patchNoteLocal(noteId, patch);
     },
     [],
   );
@@ -403,10 +442,7 @@ export function App() {
       if (!current) return;
       const trimmed = title.trim().slice(0, 300);
       if (!trimmed || trimmed === current.title) return;
-      await syncEngine.saveNoteLocal(
-        { ...current, title: trimmed, updated_at: Date.now() },
-        'update',
-      );
+      await syncEngine.patchNoteLocal(noteId, { title: trimmed });
       showToast(`Renamed to "${trimmed}"`);
     },
     [showToast],
@@ -418,10 +454,7 @@ export function App() {
       if (!current) return;
       if (current.folder_id === folderId) return;
 
-      await syncEngine.saveNoteLocal(
-        { ...current, folder_id: folderId, updated_at: Date.now() },
-        'update',
-      );
+      await syncEngine.patchNoteLocal(noteId, { folder_id: folderId });
       if (folderId) {
         const folder = await db.folders.get(folderId);
         showToast(`Moved "${current.title || 'Untitled'}" to "${folder?.name ?? 'folder'}"`);
@@ -455,10 +488,7 @@ export function App() {
     async (noteId: string) => {
       const target = await db.notes.get(noteId);
       if (!target) return;
-      await syncEngine.saveNoteLocal(
-        { ...target, is_pinned: !target.is_pinned, updated_at: Date.now() },
-        'update',
-      );
+      await syncEngine.patchNoteLocal(noteId, { is_pinned: !target.is_pinned });
     },
     [],
   );
@@ -466,19 +496,11 @@ export function App() {
   const handleRestoreRevision = useCallback(
     async (rev: NoteRevisionRecord) => {
       if (!activeNote) return;
-      const restored: LocalNote = {
-        ...activeNote,
+      await syncEngine.patchNoteLocal(activeNote.id, {
         title: rev.title,
         content_json: rev.content_json || '{}',
         content_md: rev.content_md,
-        updated_at: Date.now(),
-        is_content_loaded: true,
-      };
-      // If snapshot had only markdown, keep valid JSON conversion ready
-      if (restored.content_json === '{}' && restored.content_md) {
-        parseMarkdownToTiptapHtml(restored.content_md);
-      }
-      await syncEngine.saveNoteLocal(restored, 'update');
+      });
       void syncEngine.flushOutbox();
       showToast(`Restored snapshot v${rev.version}`);
     },
@@ -536,22 +558,67 @@ export function App() {
   }, [syncState.status]);
 
   useEffect(() => {
-    if (syncState.hydrated && syncState.status !== 'offline' && syncState.status !== 'session_expired') {
-      void refreshServerGraph();
+    if (!syncState.hydrated || syncState.status !== 'idle') return;
+    if (syncState.lastSyncedAt !== null && lastGraphSyncAtRef.current === syncState.lastSyncedAt) {
+      return;
     }
-  }, [syncState.hydrated, syncState.lastSyncedAt, syncState.status, refreshServerGraph]);
+    lastGraphSyncAtRef.current = syncState.lastSyncedAt;
+    void refreshServerGraph();
+  }, [syncState.hydrated, syncState.status, syncState.lastSyncedAt, refreshServerGraph]);
+
+  // Clear stale note links immediately when switching notes
+  useEffect(() => {
+    noteLinksAbortRef.current?.abort();
+    noteLinksReqSeqRef.current += 1;
+    setNoteLinks((prev) => (prev?.note_id === activeNoteId ? prev : null));
+    const currentStatus = syncEngine.getSnapshot().status;
+    if (!activeNoteId) {
+      setNoteLinksStatus('ready');
+    } else if (
+      !navigator.onLine ||
+      currentStatus === 'offline' ||
+      currentStatus === 'session_expired'
+    ) {
+      setNoteLinksStatus('offline');
+    } else {
+      setNoteLinksStatus('loading');
+    }
+  }, [activeNoteId]);
 
   // Fetch backlinks + unlinked mentions for the active note when inspector is open
   const refreshActiveNoteLinks = useCallback(async () => {
-    if (!activeNoteId || !navigator.onLine || syncState.status === 'session_expired') {
+    noteLinksAbortRef.current?.abort();
+    const reqId = ++noteLinksReqSeqRef.current;
+
+    if (!activeNoteId) {
       setNoteLinks(null);
+      setNoteLinksStatus('ready');
       return;
     }
-    try {
-      const report = await apiClient.getNoteLinks(activeNoteId);
-      setNoteLinks(report);
-    } catch {
+
+    if (
+      !navigator.onLine ||
+      syncState.status === 'offline' ||
+      syncState.status === 'session_expired'
+    ) {
       setNoteLinks(null);
+      setNoteLinksStatus('offline');
+      return;
+    }
+
+    const controller = new AbortController();
+    noteLinksAbortRef.current = controller;
+    setNoteLinksStatus('loading');
+
+    try {
+      const report = await apiClient.getNoteLinks(activeNoteId, controller.signal);
+      if (reqId !== noteLinksReqSeqRef.current || controller.signal.aborted) return;
+      setNoteLinks(report);
+      setNoteLinksStatus('ready');
+    } catch {
+      if (reqId !== noteLinksReqSeqRef.current || controller.signal.aborted) return;
+      setNoteLinks(null);
+      setNoteLinksStatus(!navigator.onLine ? 'offline' : 'error');
     }
   }, [activeNoteId, syncState.status]);
 
@@ -629,147 +696,181 @@ export function App() {
 
   const handleLinkUnlinkedMention = useCallback(
     async (sourceNoteId: string, targetTitle: string) => {
+      const trimmedTitle = targetTitle.trim();
       const loaded = await syncEngine.ensureNoteContentLoaded(sourceNoteId);
-      if (!loaded || !targetTitle.trim()) return;
+      if (!loaded || !trimmedTitle) return;
 
-      const escaped = targetTitle.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const regex = new RegExp(`(?<![A-Za-z0-9_\\[])${escaped}(?![A-Za-z0-9_\\]])`, 'i');
-      if (!regex.test(loaded.content_md)) {
+      const { updated: nextMd, changed } = linkFirstUnlinkedMentionOutsideCode(
+        loaded.content_md,
+        trimmedTitle,
+      );
+      if (!changed) {
         showToast('Penyebutan tidak lagi ditemukan di catatan tersebut.');
         return;
       }
 
-      const nextMd = loaded.content_md.replace(regex, `[[${targetTitle.trim()}]]`);
-      const updated: LocalNote = {
-        ...loaded,
+      await syncEngine.patchNoteLocal(sourceNoteId, {
         content_md: nextMd,
         content_json: '{}', // Re-parse fresh Markdown with wikilink chip on open
-        updated_at: Date.now(),
-        is_content_loaded: true,
-      };
-      await syncEngine.saveNoteLocal(updated, 'update');
-      showToast(`Ditautkan ke [[${targetTitle.trim()}]]`);
-      setTimeout(() => {
-        void refreshActiveNoteLinks();
-        void refreshServerGraph();
-      }, 600);
+      });
+      showToast(`Ditautkan ke [[${trimmedTitle}]]`);
+      await syncEngine.flushOutbox();
+      void refreshActiveNoteLinks();
+      void refreshServerGraph();
     },
     [refreshActiveNoteLinks, refreshServerGraph, showToast],
   );
 
   const handleOpenDailyNote = useCallback(async () => {
-    const todayWib = formatWibDate();
-    // Check if today's daily note already exists locally first for instant open
-    const existingLocal = notes.find(
-      (n) => n.deleted_at === null && n.title.trim() === todayWib,
-    );
-    if (existingLocal) {
-      handleSelectNote(existingLocal.id);
-      if (filter.kind === 'trash') setFilter({ kind: 'all' });
-      return;
-    }
+    if (dailyNoteOpeningRef.current) return;
+    dailyNoteOpeningRef.current = true;
 
-    if (navigator.onLine && syncState.status !== 'session_expired') {
-      try {
-        const res = await apiClient.openOrCreateDailyNote(todayWib);
-        // Sync folders if Daily Notes folder was freshly created
-        await syncEngine.pullDelta();
-        await db.notes.put({
-          ...res.note,
-          is_content_loaded: true,
-        });
+    try {
+      const todayWib = formatWibDate();
+      // Prefer matching note inside the Daily Notes folder first for instant local open
+      const existingDailyFolder = folders.find(
+        (f) =>
+          f.deleted_at === null &&
+          f.name.trim().toLowerCase() === DAILY_NOTES_FOLDER_NAME.toLowerCase(),
+      );
+      const existingLocal =
+        (existingDailyFolder
+          ? notes.find(
+              (n) =>
+                n.deleted_at === null &&
+                n.folder_id === existingDailyFolder.id &&
+                n.title.trim() === todayWib,
+            )
+          : undefined) ??
+        notes.find((n) => n.deleted_at === null && n.title.trim() === todayWib);
+      if (existingLocal) {
+        handleSelectNote(existingLocal.id);
         if (filter.kind === 'trash') setFilter({ kind: 'all' });
-        setActiveNoteId(res.note.id);
-        showToast(res.created ? `Daily Note ${res.date} dibuat` : `Membuka Daily Note ${res.date}`);
-        void refreshServerGraph();
         return;
-      } catch {
-        // Fall through to offline local-first creation
       }
-    }
 
-    // Offline fallback: create Daily Notes folder & today's note locally
-    let dailyFolder = folders.find(
-      (f) =>
-        f.deleted_at === null &&
-        f.name.trim().toLowerCase() === DAILY_NOTES_FOLDER_NAME.toLowerCase(),
-    );
-    const now = Date.now();
-    if (!dailyFolder) {
-      dailyFolder = {
-        id: crypto.randomUUID(),
-        name: DAILY_NOTES_FOLDER_NAME,
-        parent_id: null,
-        sort_order: 4,
+      if (navigator.onLine && syncState.status !== 'session_expired') {
+        try {
+          const res = await apiClient.openOrCreateDailyNote(todayWib);
+          // Upsert returned folder directly so it exists locally even if pullDelta returns early
+          if (res.folder) {
+            await db.folders.put(res.folder);
+          }
+          await syncEngine.pullDelta();
+          await db.notes.put({
+            ...res.note,
+            is_content_loaded: true,
+          });
+          if (filter.kind === 'trash') setFilter({ kind: 'all' });
+          setActiveNoteId(res.note.id);
+          showToast(
+            res.created ? `Daily Note ${res.date} dibuat` : `Membuka Daily Note ${res.date}`,
+          );
+          void refreshServerGraph();
+          return;
+        } catch (err) {
+          // Only fall back to offline creation on actual offline / network TypeError;
+          // never create duplicates on SessionExpiredError or server ApiError.
+          if (navigator.onLine && !(err instanceof TypeError)) {
+            showToast(err instanceof Error ? err.message : 'Gagal membuka Daily Note');
+            return;
+          }
+        }
+      }
+
+      // Offline fallback: create Daily Notes folder & today's note locally
+      let dailyFolder = existingDailyFolder;
+      const now = Date.now();
+      if (!dailyFolder) {
+        dailyFolder = {
+          id: crypto.randomUUID(),
+          name: DAILY_NOTES_FOLDER_NAME,
+          parent_id: null,
+          sort_order: 4,
+          sync_seq: 0,
+          created_at: now,
+          updated_at: now,
+          deleted_at: null,
+        };
+        await syncEngine.saveFolderLocal(dailyFolder, 'create');
+      }
+
+      const md = buildDailyNoteTemplate(todayWib);
+      const id = crypto.randomUUID();
+      const dailyNote: LocalNote = {
+        id,
+        folder_id: dailyFolder.id,
+        title: todayWib,
+        content_json: '{}',
+        content_md: md,
+        tags: ['daily-note'],
+        is_pinned: false,
+        version: 1,
         sync_seq: 0,
         created_at: now,
         updated_at: now,
         deleted_at: null,
+        is_content_loaded: true,
       };
-      await syncEngine.saveFolderLocal(dailyFolder, 'create');
+      await syncEngine.saveNoteLocal(dailyNote, 'create');
+      if (filter.kind === 'trash') setFilter({ kind: 'all' });
+      setActiveNoteId(id);
+      showToast(`Daily Note ${todayWib} dibuat (offline)`);
+    } finally {
+      dailyNoteOpeningRef.current = false;
     }
-
-    const md = buildDailyNoteTemplate(todayWib);
-    const id = crypto.randomUUID();
-    const dailyNote: LocalNote = {
-      id,
-      folder_id: dailyFolder.id,
-      title: todayWib,
-      content_json: '{}',
-      content_md: md,
-      tags: ['daily-note'],
-      is_pinned: false,
-      version: 1,
-      sync_seq: 0,
-      created_at: now,
-      updated_at: now,
-      deleted_at: null,
-      is_content_loaded: true,
-    };
-    await syncEngine.saveNoteLocal(dailyNote, 'create');
-    if (filter.kind === 'trash') setFilter({ kind: 'all' });
-    setActiveNoteId(id);
-    showToast(`Daily Note ${todayWib} dibuat (offline)`);
   }, [filter.kind, folders, handleSelectNote, notes, refreshServerGraph, showToast, syncState.status]);
 
   const handleSetupParaFolders = useCallback(async () => {
-    if (navigator.onLine && syncState.status !== 'session_expired') {
-      try {
-        const res = await apiClient.scaffoldParaFolders();
-        if (res.folders.length > 0) {
-          await db.folders.bulkPut(res.folders);
-        }
-        showToast('Struktur folder PARA + Daily Notes siap!');
-        void refreshServerGraph();
-        return;
-      } catch {
-        // Fall through to offline creation
-      }
-    }
+    if (paraScaffoldingRef.current) return;
+    paraScaffoldingRef.current = true;
 
-    const now = Date.now();
-    for (let i = 0; i < PARA_FOLDER_NAMES.length; i++) {
-      const name = PARA_FOLDER_NAMES[i];
-      const exists = folders.some(
-        (f) => f.deleted_at === null && f.name.trim().toLowerCase() === name.toLowerCase(),
-      );
-      if (!exists) {
-        await syncEngine.saveFolderLocal(
-          {
-            id: crypto.randomUUID(),
-            name,
-            parent_id: null,
-            sort_order: i,
-            sync_seq: 0,
-            created_at: now,
-            updated_at: now,
-            deleted_at: null,
-          },
-          'create',
-        );
+    try {
+      if (navigator.onLine && syncState.status !== 'session_expired') {
+        try {
+          const res = await apiClient.scaffoldParaFolders();
+          if (res.folders.length > 0) {
+            await db.folders.bulkPut(res.folders);
+          }
+          showToast('Struktur folder PARA + Daily Notes siap!');
+          void refreshServerGraph();
+          return;
+        } catch (err) {
+          // Only fall back to offline creation on actual offline / network TypeError;
+          // never create duplicate folders on SessionExpiredError or server ApiError.
+          if (navigator.onLine && !(err instanceof TypeError)) {
+            showToast(err instanceof Error ? err.message : 'Gagal menyiapkan folder PARA');
+            return;
+          }
+        }
       }
+
+      const now = Date.now();
+      for (let i = 0; i < PARA_FOLDER_NAMES.length; i++) {
+        const name = PARA_FOLDER_NAMES[i];
+        const exists = folders.some(
+          (f) => f.deleted_at === null && f.name.trim().toLowerCase() === name.toLowerCase(),
+        );
+        if (!exists) {
+          await syncEngine.saveFolderLocal(
+            {
+              id: crypto.randomUUID(),
+              name,
+              parent_id: null,
+              sort_order: i,
+              sync_seq: 0,
+              created_at: now,
+              updated_at: now,
+              deleted_at: null,
+            },
+            'create',
+          );
+        }
+      }
+      showToast('Struktur folder PARA + Daily Notes siap!');
+    } finally {
+      paraScaffoldingRef.current = false;
     }
-    showToast('Struktur folder PARA + Daily Notes siap!');
   }, [folders, refreshServerGraph, showToast, syncState.status]);
 
   // Global keyboard shortcuts: Ctrl+K, Ctrl+\, Alt+N, Alt+D (Daily Note), Ctrl+Shift+G (Neural Map)
@@ -785,10 +886,10 @@ export function App() {
       } else if (mod && e.key === '\\') {
         e.preventDefault();
         setSidebarOpen((prev) => !prev);
-      } else if (e.altKey && e.key.toLowerCase() === 'n') {
+      } else if (e.altKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase() === 'n') {
         e.preventDefault();
         void handleCreateNote();
-      } else if (e.altKey && e.key.toLowerCase() === 'd') {
+      } else if (e.altKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase() === 'd') {
         e.preventDefault();
         void handleOpenDailyNote();
       }
@@ -1118,81 +1219,96 @@ export function App() {
               className="fixed inset-0 z-30 bg-black/40 backdrop-blur-[1px] xl:hidden"
             />
             <div className="fixed inset-y-0 right-0 z-40 flex h-full xl:static xl:z-auto">
-              <RightInspectorPanel
-                open={inspectorOpen}
-                activeNote={activeNote}
-                graph={hybridGraph}
-                noteLinks={noteLinks}
-                folderPaths={folderPaths}
-                onClose={() => setInspectorOpen(false)}
-                onSelectNote={handleSelectNote}
-                onCreateGhostNote={(title) => void handleCreateNoteWithTitle(title)}
-                onLinkUnlinkedMention={(sourceId, targetTitle) =>
-                  void handleLinkUnlinkedMention(sourceId, targetTitle)
-                }
-                onJumpToHeading={(idx) => scrollToHeadingRef.current?.(idx)}
-                onOpenFullNeuralMap={() => setNeuralMapOpen(true)}
-              />
+              <Suspense fallback={null}>
+                <RightInspectorPanel
+                  open={inspectorOpen}
+                  activeNote={activeNote}
+                  graph={hybridGraph}
+                  noteLinks={noteLinks}
+                  noteLinksStatus={noteLinksStatus}
+                  folderPaths={folderPaths}
+                  onClose={() => setInspectorOpen(false)}
+                  onSelectNote={handleSelectNote}
+                  onCreateGhostNote={(title) => void handleCreateNoteWithTitle(title)}
+                  onLinkUnlinkedMention={(sourceId, targetTitle) =>
+                    void handleLinkUnlinkedMention(sourceId, targetTitle)
+                  }
+                  onJumpToHeading={(idx) => scrollToHeadingRef.current?.(idx)}
+                  onOpenFullNeuralMap={() => setNeuralMapOpen(true)}
+                />
+              </Suspense>
             </div>
           </>
         )}
       </div>
 
-      {/* Modals (Native <dialog>) */}
-      <FullNeuralMapModal
-        open={neuralMapOpen}
-        graph={hybridGraph}
-        activeNoteId={activeNoteId}
-        onClose={() => setNeuralMapOpen(false)}
-        onSelectNote={handleSelectNote}
-        onCreateGhostNote={(title) => void handleCreateNoteWithTitle(title)}
-      />
+      {/* Modals (Native <dialog>, lazy-loaded and kept mounted after first open for focus restoration) */}
+      <Suspense fallback={null}>
+        {(neuralMapMounted || neuralMapOpen) && (
+          <FullNeuralMapModal
+            open={neuralMapOpen}
+            graph={hybridGraph}
+            activeNoteId={activeNoteId}
+            onClose={() => setNeuralMapOpen(false)}
+            onSelectNote={handleSelectNote}
+            onCreateGhostNote={(title) => void handleCreateNoteWithTitle(title)}
+          />
+        )}
 
-      <CommandPaletteModal
-        open={commandPaletteOpen}
-        onClose={() => setCommandPaletteOpen(false)}
-        onSelectNote={handleSelectNote}
-        onCreateNote={() => void handleCreateNote()}
-        onOpenDailyNote={() => void handleOpenDailyNote()}
-        onOpenNeuralMap={() => setNeuralMapOpen(true)}
-        onSetupParaFolders={() => void handleSetupParaFolders()}
-        onToggleSidebar={() => setSidebarOpen((prev) => !prev)}
-        onToggleRawMode={() => setRawMode((prev) => !prev)}
-        onExportZip={() => void handleExportZip()}
-        onRequestLockWipe={() => setLockWipeOpen(true)}
-      />
+        {(commandPaletteMounted || commandPaletteOpen) && (
+          <CommandPaletteModal
+            open={commandPaletteOpen}
+            onClose={() => setCommandPaletteOpen(false)}
+            onSelectNote={handleSelectNote}
+            onCreateNote={() => void handleCreateNote()}
+            onOpenDailyNote={() => void handleOpenDailyNote()}
+            onOpenNeuralMap={() => setNeuralMapOpen(true)}
+            onSetupParaFolders={() => void handleSetupParaFolders()}
+            onToggleSidebar={() => setSidebarOpen((prev) => !prev)}
+            onToggleRawMode={() => setRawMode((prev) => !prev)}
+            onExportZip={() => void handleExportZip()}
+            onRequestLockWipe={() => setLockWipeOpen(true)}
+          />
+        )}
 
-      <RevisionHistoryModal
-        open={revisionsOpen}
-        noteId={activeNote?.id ?? null}
-        noteTitle={activeNote?.title ?? 'Untitled'}
-        onClose={() => setRevisionsOpen(false)}
-        onRestoreRevision={(rev) => void handleRestoreRevision(rev)}
-      />
+        {(revisionsMounted || revisionsOpen) && (
+          <RevisionHistoryModal
+            open={revisionsOpen}
+            noteId={activeNote?.id ?? null}
+            noteTitle={activeNote?.title ?? 'Untitled'}
+            onClose={() => setRevisionsOpen(false)}
+            onRestoreRevision={(rev) => void handleRestoreRevision(rev)}
+          />
+        )}
 
-      <ConflictModal
-        conflict={syncState.conflict}
-        onResolve={async (choice) => {
-          const targetId = await syncEngine.resolveConflict(choice);
-          if (targetId) {
-            setActiveNoteId(targetId);
-            showToast(
-              choice === 'cloud'
-                ? 'Applied cloud version'
-                : choice === 'local'
-                  ? 'Overwrote cloud with local version'
-                  : 'Saved both versions (Conflict Copy created)',
-            );
-          }
-        }}
-      />
+        {(conflictMounted || syncState.conflict !== null) && (
+          <ConflictModal
+            conflict={syncState.conflict}
+            onResolve={async (choice) => {
+              const targetId = await syncEngine.resolveConflict(choice);
+              if (targetId) {
+                setActiveNoteId(targetId);
+                showToast(
+                  choice === 'cloud'
+                    ? 'Applied cloud version'
+                    : choice === 'local'
+                      ? 'Overwrote cloud with local version'
+                      : 'Saved both versions (Conflict Copy created)',
+                );
+              }
+            }}
+          />
+        )}
 
-      <LockWipeModal
-        open={lockWipeOpen}
-        pendingCount={syncState.pendingCount}
-        onClose={() => setLockWipeOpen(false)}
-        onConfirmWipe={() => void syncEngine.lockAndWipeLocalCache()}
-      />
+        {(lockWipeMounted || lockWipeOpen) && (
+          <LockWipeModal
+            open={lockWipeOpen}
+            pendingCount={syncState.pendingCount}
+            onClose={() => setLockWipeOpen(false)}
+            onConfirmWipe={() => void syncEngine.lockAndWipeLocalCache()}
+          />
+        )}
+      </Suspense>
 
       {/* Non-blocking Toast */}
       {toastMessage && (

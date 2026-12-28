@@ -40,6 +40,35 @@ export class ApiError extends Error {
   }
 }
 
+const DEFAULT_FETCH_TIMEOUT_MS = 25_000;
+const HEALTH_PROBE_TIMEOUT_MS = 8_000;
+
+function createTimeoutSignal(timeoutMs: number, callerSignal?: AbortSignal | null): AbortSignal {
+  const timeoutSignal =
+    typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+      ? AbortSignal.timeout(timeoutMs)
+      : undefined;
+
+  if (callerSignal && timeoutSignal) {
+    if (typeof AbortSignal.any === 'function') {
+      return AbortSignal.any([callerSignal, timeoutSignal]);
+    }
+    return callerSignal;
+  }
+
+  if (callerSignal) return callerSignal;
+  if (timeoutSignal) return timeoutSignal;
+
+  const controller = new AbortController();
+  setTimeout(() => controller.abort(new DOMException('Request timed out', 'TimeoutError')), timeoutMs);
+  return controller.signal;
+}
+
+function isJsonContentType(response: Response): boolean {
+  const contentType = response.headers?.get('content-type') || '';
+  return contentType.toLowerCase().includes('application/json');
+}
+
 /**
  * Verifies whether the user's Cloudflare Access session is genuinely expired by probing
  * the lightweight `/api/health` endpoint. Prevents corporate proxies / WAF 403/302 blocks
@@ -52,6 +81,7 @@ async function probeSessionStatus(): Promise<'alive' | 'expired' | 'network_erro
       redirect: 'manual',
       credentials: 'same-origin',
       cache: 'no-store',
+      signal: createTimeoutSignal(HEALTH_PROBE_TIMEOUT_MS),
     });
 
     if (
@@ -67,8 +97,7 @@ async function probeSessionStatus(): Promise<'alive' | 'expired' | 'network_erro
       return 'network_error';
     }
 
-    const contentType = probe.headers.get('content-type') || '';
-    if (!contentType.toLowerCase().includes('application/json')) {
+    if (!isJsonContentType(probe)) {
       return 'expired';
     }
 
@@ -85,12 +114,18 @@ async function probeSessionStatus(): Promise<'alive' | 'expired' | 'network_erro
  * surface cleanly as `opaqueredirect` instead of silently failing CORS or returning HTML.
  */
 async function apiFetch<T>(url: string, init: RequestInit = {}): Promise<T> {
+  const method = (init.method || 'GET').toUpperCase();
+  const isMutating =
+    method === 'POST' || method === 'PUT' || method === 'DELETE' || method === 'PATCH';
+  const isFormData = typeof FormData !== 'undefined' && init.body instanceof FormData;
+
   const response = await fetch(url, {
     ...init,
+    signal: createTimeoutSignal(DEFAULT_FETCH_TIMEOUT_MS, init.signal),
     redirect: 'manual',
     credentials: 'same-origin',
     headers: {
-      ...(init.body && !(init.body instanceof FormData)
+      ...((isMutating || init.body) && !isFormData
         ? { 'Content-Type': 'application/json' }
         : {}),
       ...(init.headers || {}),
@@ -118,15 +153,12 @@ async function apiFetch<T>(url: string, init: RequestInit = {}): Promise<T> {
 
     // Session is confirmed alive — the rejection came from an upstream proxy/WAF or endpoint policy
     let serverMessage = '';
-    if (response.status === 401 || response.status === 403) {
-      const contentType = response.headers.get('content-type') || '';
-      if (contentType.toLowerCase().includes('application/json')) {
-        try {
-          const errBody = (await response.json()) as { message?: string; error?: string };
-          serverMessage = errBody.message || errBody.error || '';
-        } catch {
-          // Ignore non-JSON error body
-        }
+    if ((response.status === 401 || response.status === 403) && isJsonContentType(response)) {
+      try {
+        const errBody = (await response.json()) as { message?: string; error?: string };
+        serverMessage = errBody.message || errBody.error || '';
+      } catch {
+        // Ignore malformed JSON error body
       }
     }
 
@@ -145,6 +177,9 @@ async function apiFetch<T>(url: string, init: RequestInit = {}): Promise<T> {
   }
 
   if (response.status === 409) {
+    if (!isJsonContentType(response)) {
+      throw new ApiError(409, 'Konflik sinkronisasi (server mengembalikan respons non-JSON).');
+    }
     const payload = (await response.json()) as ConflictErrorPayload;
     throw new ConflictError(payload);
   }
@@ -152,25 +187,50 @@ async function apiFetch<T>(url: string, init: RequestInit = {}): Promise<T> {
   if (response.status === 413) {
     let message =
       'Catatan terlalu besar untuk disimpan ke server (batas ukuran D1). Coba pecah menjadi beberapa catatan.';
-    try {
-      const errBody = (await response.json()) as { message?: string };
-      if (errBody.message) message = errBody.message;
-    } catch {
-      // Keep default message
+    if (isJsonContentType(response)) {
+      try {
+        const errBody = (await response.json()) as { message?: string };
+        if (errBody.message) message = errBody.message;
+      } catch {
+        // Keep default message
+      }
     }
     throw new ApiError(413, message);
   }
 
   if (!response.ok) {
     let message = `Request failed (${response.status})`;
-    try {
-      const errBody = (await response.json()) as { message?: string; error?: string };
-      if (errBody.message) message = errBody.message;
-      else if (errBody.error) message = errBody.error;
-    } catch {
-      // Ignore JSON parse error
+    if (isJsonContentType(response)) {
+      try {
+        const errBody = (await response.json()) as { message?: string; error?: string };
+        if (errBody.message) message = errBody.message;
+        else if (errBody.error) message = errBody.error;
+      } catch {
+        // Ignore JSON parse error
+      }
     }
     throw new ApiError(response.status, message);
+  }
+
+  if (response.status === 204) {
+    return undefined as T;
+  }
+
+  if (!isJsonContentType(response)) {
+    if (url === '/api/health') {
+      throw new SessionExpiredError();
+    }
+    const sessionStatus = await probeSessionStatus();
+    if (sessionStatus === 'expired') {
+      throw new SessionExpiredError();
+    }
+    if (sessionStatus === 'network_error') {
+      throw new TypeError('Koneksi terputus saat memverifikasi sesi');
+    }
+    throw new ApiError(
+      response.status,
+      'Server mengembalikan respons non-JSON (kemungkinan halaman proxy/WAF) — sesi login masih aktif.',
+    );
   }
 
   return (await response.json()) as T;
@@ -226,12 +286,15 @@ export const apiClient = {
       force?: boolean;
       restore?: boolean;
     },
-  ): Promise<NoteRecord> {
+  ): Promise<NoteRecord & { propagated_count?: number }> {
     const encoded = await encodeTransportPayload(payload);
-    return apiFetch<NoteRecord>(`/api/notes/${encodeURIComponent(id)}/update`, {
-      method: 'POST',
-      body: JSON.stringify(encoded),
-    });
+    return apiFetch<NoteRecord & { propagated_count?: number }>(
+      `/api/notes/${encodeURIComponent(id)}/update`,
+      {
+        method: 'POST',
+        body: JSON.stringify(encoded),
+      },
+    );
   },
 
   deleteNote(id: string, hard = false): Promise<NoteRecord | { deleted: true; id: string }> {
@@ -310,13 +373,29 @@ export const apiClient = {
     return apiFetch<KnowledgeGraphResponse>(`/api/graph${qs ? `?${qs}` : ''}`);
   },
 
-  getNoteLinks(noteId: string): Promise<NoteLinksResponse> {
-    return apiFetch<NoteLinksResponse>(`/api/notes/${encodeURIComponent(noteId)}/links`);
+  getNoteLinks(noteId: string, signal?: AbortSignal): Promise<NoteLinksResponse> {
+    return apiFetch<NoteLinksResponse>(`/api/notes/${encodeURIComponent(noteId)}/links`, {
+      signal,
+    });
   },
 
-  openOrCreateDailyNote(
-    date?: string,
-  ): Promise<{ note: NoteRecord; created: boolean; date: string; folder_id: string | null }> {
+  reindexGraph(): Promise<{ ok?: boolean; indexed?: number; [key: string]: unknown }> {
+    return apiFetch<{ ok?: boolean; indexed?: number; [key: string]: unknown }>(
+      '/api/graph/reindex',
+      {
+        method: 'POST',
+        body: JSON.stringify({}),
+      },
+    );
+  },
+
+  openOrCreateDailyNote(date?: string): Promise<{
+    note: NoteRecord;
+    created: boolean;
+    date: string;
+    folder_id: string | null;
+    folder?: FolderRecord;
+  }> {
     return apiFetch('/api/daily-note', {
       method: 'POST',
       body: JSON.stringify(date ? { date } : {}),

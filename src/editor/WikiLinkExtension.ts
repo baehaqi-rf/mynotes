@@ -1,5 +1,7 @@
 import { InputRule, mergeAttributes, Node } from '@tiptap/core';
+import type { Node as ProseMirrorNode } from '@tiptap/pm/model';
 import { Plugin, PluginKey } from '@tiptap/pm/state';
+import { Decoration, DecorationSet } from '@tiptap/pm/view';
 
 export interface WikiLinkHoverPayload {
   target: string;
@@ -14,7 +16,49 @@ export interface WikiLinkOptions {
   isResolved?: (target: string, noteId: string | null) => boolean;
 }
 
+export const wikiLinkResolutionPluginKey = new PluginKey('wikiLinkResolution');
+
 const WIKILINK_INPUT_REGEX = /\[\[([^\[\]\r\n|]+?)(?:\|([^\[\]\r\n]+?))?\]\]$/;
+
+function buildWikiLinkDecorations(doc: ProseMirrorNode, options: WikiLinkOptions): DecorationSet {
+  const decorations: Decoration[] = [];
+  doc.descendants((node, pos) => {
+    if (node.type.name !== 'wikiLink') return;
+    const target = String(node.attrs.target ?? '').trim();
+    const noteId = typeof node.attrs.noteId === 'string' ? node.attrs.noteId : null;
+    const resolved = options.isResolved ? options.isResolved(target, noteId) : true;
+    decorations.push(
+      Decoration.node(
+        pos,
+        pos + node.nodeSize,
+        resolved
+          ? { 'data-resolved': 'true' }
+          : { 'data-resolved': 'false', class: 'wiki-link-ghost' },
+      ),
+    );
+  });
+  return DecorationSet.create(doc, decorations);
+}
+
+function getWikiLinkElement(target: EventTarget | null): HTMLElement | null {
+  return (target as HTMLElement | null)?.closest?.(
+    'span[data-type="wiki-link"]',
+  ) as HTMLElement | null;
+}
+
+function emitHoverForElement(el: HTMLElement, onHover?: WikiLinkOptions['onHover']): boolean {
+  const target = el.getAttribute('data-target') || '';
+  if (!target || !onHover) return false;
+  const alias = el.getAttribute('data-alias') || null;
+  const noteId = el.getAttribute('data-note-id') || null;
+  onHover({
+    target,
+    alias,
+    noteId,
+    rect: el.getBoundingClientRect(),
+  });
+  return false;
+}
 
 export const WikiLinkNode = Node.create<WikiLinkOptions>({
   name: 'wikiLink',
@@ -57,19 +101,17 @@ export const WikiLinkNode = Node.create<WikiLinkOptions>({
 
   renderHTML({ node, HTMLAttributes }) {
     const target = String(node.attrs.target ?? '').trim();
-    const alias = typeof node.attrs.alias === 'string' && node.attrs.alias.trim()
-      ? node.attrs.alias.trim()
-      : null;
-    const noteId = typeof node.attrs.noteId === 'string' ? node.attrs.noteId : null;
-    const resolved = this.options.isResolved ? this.options.isResolved(target, noteId) : true;
+    const alias =
+      typeof node.attrs.alias === 'string' && node.attrs.alias.trim()
+        ? node.attrs.alias.trim()
+        : null;
     const label = alias || target;
 
     return [
       'span',
       mergeAttributes(HTMLAttributes, {
         'data-type': 'wiki-link',
-        'data-resolved': resolved ? 'true' : 'false',
-        class: `wiki-link-chip${resolved ? '' : ' wiki-link-ghost'}`,
+        class: 'wiki-link-chip',
         role: 'link',
         tabindex: '0',
       }),
@@ -87,7 +129,8 @@ export const WikiLinkNode = Node.create<WikiLinkOptions>({
           for (let d = $from.depth; d > 0; d--) {
             if ($from.node(d).type.name === 'codeBlock') return null;
           }
-          if ($from.marks().some((m) => m.type.name === 'code')) {
+          const codeMark = state.schema.marks.code;
+          if (codeMark && range.from < range.to && state.doc.rangeHasMark(range.from, range.to, codeMark)) {
             return null;
           }
 
@@ -104,49 +147,80 @@ export const WikiLinkNode = Node.create<WikiLinkOptions>({
 
   addProseMirrorPlugins() {
     const options = this.options;
+    const handleNavigateFromElement = (el: HTMLElement, event: Event) => {
+      const target = el.getAttribute('data-target') || '';
+      const noteId = el.getAttribute('data-note-id') || null;
+      if (target && options.onNavigate) {
+        event.preventDefault();
+        event.stopPropagation();
+        options.onHover?.(null);
+        options.onNavigate(target, noteId);
+        return true;
+      }
+      return false;
+    };
+
     return [
+      new Plugin<DecorationSet>({
+        key: wikiLinkResolutionPluginKey,
+        state: {
+          init(_config, state) {
+            return buildWikiLinkDecorations(state.doc, options);
+          },
+          apply(tr, oldSet, _oldState, newState) {
+            if (tr.docChanged || tr.getMeta(wikiLinkResolutionPluginKey)) {
+              return buildWikiLinkDecorations(newState.doc, options);
+            }
+            return oldSet;
+          },
+        },
+        props: {
+          decorations(state) {
+            return wikiLinkResolutionPluginKey.getState(state);
+          },
+        },
+      }),
       new Plugin({
         key: new PluginKey('wikiLinkInteraction'),
         props: {
           handleDOMEvents: {
             click: (_view, event) => {
-              const el = (event.target as HTMLElement | null)?.closest?.(
-                'span[data-type="wiki-link"]',
-              ) as HTMLElement | null;
+              const el = getWikiLinkElement(event.target);
               if (!el) return false;
-              const target = el.getAttribute('data-target') || '';
-              const noteId = el.getAttribute('data-note-id') || null;
-              if (target && options.onNavigate) {
-                event.preventDefault();
-                event.stopPropagation();
+              return handleNavigateFromElement(el, event);
+            },
+            keydown: (_view, event) => {
+              const el = getWikiLinkElement(event.target);
+              if (!el) return false;
+              if (event.key === 'Escape') {
                 options.onHover?.(null);
-                options.onNavigate(target, noteId);
-                return true;
+                return false;
+              }
+              if (event.key !== 'Enter' && event.key !== ' ') return false;
+              return handleNavigateFromElement(el, event);
+            },
+            mouseover: (_view, event) => {
+              const el = getWikiLinkElement(event.target);
+              if (!el) return false;
+              return emitHoverForElement(el, options.onHover);
+            },
+            mouseout: (_view, event) => {
+              const el = getWikiLinkElement(event.target);
+              if (el && options.onHover) {
+                if (el.contains(event.relatedTarget as globalThis.Node | null)) return false;
+                options.onHover(null);
               }
               return false;
             },
-            mouseover: (_view, event) => {
-              const el = (event.target as HTMLElement | null)?.closest?.(
-                'span[data-type="wiki-link"]',
-              ) as HTMLElement | null;
+            focusin: (_view, event) => {
+              const el = getWikiLinkElement(event.target);
               if (!el) return false;
-              const target = el.getAttribute('data-target') || '';
-              if (!target || !options.onHover) return false;
-              const alias = el.getAttribute('data-alias') || null;
-              const noteId = el.getAttribute('data-note-id') || null;
-              options.onHover({
-                target,
-                alias,
-                noteId,
-                rect: el.getBoundingClientRect(),
-              });
-              return false;
+              return emitHoverForElement(el, options.onHover);
             },
-            mouseout: (_view, event) => {
-              const el = (event.target as HTMLElement | null)?.closest?.(
-                'span[data-type="wiki-link"]',
-              );
+            focusout: (_view, event) => {
+              const el = getWikiLinkElement(event.target);
               if (el && options.onHover) {
+                if (el.contains(event.relatedTarget as globalThis.Node | null)) return false;
                 options.onHover(null);
               }
               return false;

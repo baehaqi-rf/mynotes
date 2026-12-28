@@ -11,4 +11,5 @@ export interface Env {
 
 export interface AuthVariables {
   userEmail: string;
+  mcpScopes?: string[];
 }

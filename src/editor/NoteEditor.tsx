@@ -38,6 +38,8 @@ import {
 import {
   buildNoteExcerpt,
   classifyParaCategory,
+  fuzzyWikiKey,
+  normalizeWikiKey,
   PARA_COLORS,
   resolveWikiLinkTarget,
 } from '@shared/wikilinks';
@@ -47,7 +49,11 @@ import { DataGridNode } from '@/editor/DataGridNode';
 import { ExcelAndMediaExtension } from '@/editor/ExcelAndMediaPlugin';
 import { PendingAwareImage } from '@/editor/PendingImageNode';
 import { SlashCommandOverlay } from '@/editor/SlashCommandMenu';
-import { WikiLinkNode, type WikiLinkHoverPayload } from '@/editor/WikiLinkExtension';
+import {
+  WikiLinkNode,
+  wikiLinkResolutionPluginKey,
+  type WikiLinkHoverPayload,
+} from '@/editor/WikiLinkExtension';
 import { WikiLinkSuggestionOverlay } from '@/editor/WikiLinkSuggestionOverlay';
 import {
   parseMarkdownToTiptapHtml,
@@ -120,6 +126,14 @@ function extractCurrentTableMatrix(editor: ReturnType<typeof useEditor>): {
 const EMPTY_FOLDER_PATHS = new Map<string, string>();
 const EMPTY_NOTES: LocalNote[] = [];
 
+interface WikiLinkIndex {
+  activeById: Map<string, LocalNote>;
+  pathKeys: Set<string>;
+  titleKeys: Set<string>;
+  fuzzyKeys: Set<string>;
+  activeCandidates: Array<LocalNote & { folder_path: string }>;
+}
+
 export function NoteEditor({
   note,
   rawMode,
@@ -143,36 +157,70 @@ export function NoteEditor({
   const [isInTable, setIsInTable] = useState(false);
   const [hoverPreview, setHoverPreview] = useState<WikiLinkHoverPayload | null>(null);
 
+  const wikiLinkIndex = useMemo<WikiLinkIndex>(() => {
+    const activeById = new Map<string, LocalNote>();
+    const pathKeys = new Set<string>();
+    const titleKeys = new Set<string>();
+    const fuzzyKeys = new Set<string>();
+    const activeCandidates: Array<LocalNote & { folder_path: string }> = [];
+
+    for (const n of allNotes) {
+      if (n.deleted_at !== null) continue;
+      activeById.set(n.id, n);
+      const folderPath = n.folder_id ? folderPaths.get(n.folder_id) ?? '' : '';
+      activeCandidates.push({ ...n, folder_path: folderPath });
+
+      const normTitle = normalizeWikiKey(n.title);
+      if (normTitle) {
+        titleKeys.add(normTitle);
+      }
+      const fz = fuzzyWikiKey(n.title);
+      if (fz.length >= 2) {
+        fuzzyKeys.add(fz);
+      }
+      const fullPath = folderPath ? normalizeWikiKey(`${folderPath}/${n.title}`) : normTitle;
+      if (fullPath) {
+        pathKeys.add(fullPath);
+        if (fullPath.includes('/')) {
+          const parts = fullPath.split('/');
+          for (let i = 1; i < parts.length; i++) {
+            pathKeys.add(parts.slice(i).join('/'));
+          }
+        }
+      }
+    }
+
+    return { activeById, pathKeys, titleKeys, fuzzyKeys, activeCandidates };
+  }, [allNotes, folderPaths]);
+
   const noteIdRef = useRef<string>(note.id);
-  const noteFolderIdRef = useRef<string | null>(note.folder_id);
-  const allNotesRef = useRef<LocalNote[]>(allNotes);
-  const folderPathsRef = useRef<Map<string, string>>(folderPaths);
+  const rawModeRef = useRef<boolean>(rawMode);
+  const wikiLinkIndexRef = useRef<WikiLinkIndex>(wikiLinkIndex);
   const onOpenWikiLinkRef = useRef(onOpenWikiLink);
   const onChangeNoteRef = useRef(onChangeNote);
   const onToastRef = useRef(onToast);
   const onMarkdownFileDropRef = useRef(onMarkdownFileDrop);
   const isApplyingExternalRef = useRef(false);
   const isTitleFocusedRef = useRef(false);
+  const titleFocusNoteIdRef = useRef<string | null>(null);
   const lastLoadedNoteIdRef = useRef<string | null>(null);
   const lastLoadedContentFlagRef = useRef<boolean>(false);
   const lastEmittedJsonRef = useRef<string>(note.content_json);
+  const lastEmittedMdRef = useRef<string>(note.content_md);
   const lastEmittedTitleRef = useRef<string>(note.title);
+  const rawMarkdownRef = useRef<string>(note.content_md);
   const rawDirtyRef = useRef(false);
   const rawSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     noteIdRef.current = note.id;
-    noteFolderIdRef.current = note.folder_id;
-  }, [note.id, note.folder_id]);
+  }, [note.id]);
 
   useEffect(() => {
-    allNotesRef.current = allNotes;
-  }, [allNotes]);
-
-  useEffect(() => {
-    folderPathsRef.current = folderPaths;
-  }, [folderPaths]);
+    rawModeRef.current = rawMode;
+  }, [rawMode]);
 
   useEffect(() => {
     onOpenWikiLinkRef.current = onOpenWikiLink;
@@ -194,6 +242,17 @@ export function NoteEditor({
     return () => {
       if (rawSyncTimerRef.current) {
         clearTimeout(rawSyncTimerRef.current);
+        rawSyncTimerRef.current = null;
+      }
+      if (rawDirtyRef.current) {
+        const targetId = lastLoadedNoteIdRef.current ?? noteIdRef.current;
+        rawDirtyRef.current = false;
+        if (targetId) {
+          onChangeNoteRef.current(targetId, {
+            content_md: rawMarkdownRef.current,
+            content_json: '{}',
+          });
+        }
       }
     };
   }, []);
@@ -264,15 +323,15 @@ export function NoteEditor({
           setHoverPreview(payload);
         },
         isResolved: (target, noteId) => {
-          const active = allNotesRef.current.filter((n) => n.deleted_at === null);
-          if (noteId && active.some((n) => n.id === noteId)) return true;
-          const candidates = active.map((n) => ({
-            id: n.id,
-            title: n.title,
-            folder_id: n.folder_id,
-            folder_path: n.folder_id ? folderPathsRef.current.get(n.folder_id) ?? '' : '',
-          }));
-          return Boolean(resolveWikiLinkTarget(target, candidates, noteFolderIdRef.current));
+          const idx = wikiLinkIndexRef.current;
+          if (noteId && idx.activeById.has(noteId)) return true;
+          const norm = normalizeWikiKey(target);
+          if (!norm) return false;
+          if (norm.includes('/') && idx.pathKeys.has(norm)) return true;
+          if (idx.titleKeys.has(norm)) return true;
+          const fuzzy = fuzzyWikiKey(target);
+          if (fuzzy.length >= 2 && idx.fuzzyKeys.has(fuzzy)) return true;
+          return false;
         },
       }),
       ExcelAndMediaExtension.configure({
@@ -292,6 +351,9 @@ export function NoteEditor({
       const contentJson = JSON.stringify(json);
       const contentMd = serializeTiptapToMarkdown(json);
       lastEmittedJsonRef.current = contentJson;
+      lastEmittedMdRef.current = contentMd;
+      rawMarkdownRef.current = contentMd;
+      rawDirtyRef.current = false;
       setRawMarkdown(contentMd);
       setIsInTable(ed.isActive('table'));
       checkWideContent(json);
@@ -308,11 +370,74 @@ export function NoteEditor({
     },
   });
 
+  // Refresh WikiLink resolved/ghost decorations whenever the note/folder index changes
+  useEffect(() => {
+    wikiLinkIndexRef.current = wikiLinkIndex;
+    if (!editor || editor.isDestroyed) return;
+    editor.view.dispatch(
+      editor.state.tr
+        .setMeta(wikiLinkResolutionPluginKey, wikiLinkIndex)
+        .setMeta('addToHistory', false),
+    );
+  }, [editor, wikiLinkIndex]);
+
+  // Clear hover preview card on note switch or raw mode toggle
+  useEffect(() => {
+    setHoverPreview(null);
+  }, [note.id, rawMode]);
+
+  // Clear hover preview card on editor scroll container scroll or window resize
+  useEffect(() => {
+    const el = scrollContainerRef.current;
+    if (!el || !hoverPreview) return;
+    const clearHover = () => setHoverPreview(null);
+    el.addEventListener('scroll', clearHover, { passive: true });
+    window.addEventListener('resize', clearHover);
+    return () => {
+      el.removeEventListener('scroll', clearHover);
+      window.removeEventListener('resize', clearHover);
+    };
+  }, [hoverPreview]);
+
+  // Clear hover preview card if the hovered wikilink chip is removed during an editor update
+  useEffect(() => {
+    if (!editor || !hoverPreview) return;
+    const handleEditorUpdate = () => {
+      let found = false;
+      editor.state.doc.descendants((node) => {
+        if (found) return false;
+        if (node.type.name === 'wikiLink') {
+          const nodeTarget = String(node.attrs.target ?? '').trim();
+          const nodeNoteId = typeof node.attrs.noteId === 'string' ? node.attrs.noteId : null;
+          if (
+            nodeTarget === hoverPreview.target &&
+            (!hoverPreview.noteId || nodeNoteId === hoverPreview.noteId)
+          ) {
+            found = true;
+            return false;
+          }
+        }
+        return true;
+      });
+      if (!found) {
+        setHoverPreview(null);
+      }
+    };
+    editor.on('update', handleEditorUpdate);
+    return () => {
+      editor.off('update', handleEditorUpdate);
+    };
+  }, [editor, hoverPreview]);
+
   // Expose smooth scroll-to-heading for the Right Inspector Outline tab
   useEffect(() => {
     if (!scrollToHeadingRef) return;
     scrollToHeadingRef.current = (headingIndex: number) => {
-      if (!editor) return;
+      if (!editor || editor.isDestroyed) return;
+      if (rawModeRef.current) {
+        onToastRef.current('Switch to Visual mode to jump to a heading');
+        return;
+      }
       const headings = editor.view.dom.querySelectorAll('h1, h2, h3');
       const targetEl = headings[headingIndex] as HTMLElement | undefined;
       if (targetEl) {
@@ -337,7 +462,21 @@ export function NoteEditor({
         clearTimeout(rawSyncTimerRef.current);
         rawSyncTimerRef.current = null;
       }
+      if (isNoteSwitch) {
+        const prevNoteId = lastLoadedNoteIdRef.current;
+        if (rawDirtyRef.current && prevNoteId) {
+          const dirtyMd = rawMarkdownRef.current;
+          rawDirtyRef.current = false;
+          onChangeNoteRef.current(prevNoteId, {
+            content_md: dirtyMd,
+            content_json: '{}',
+          });
+        }
+        setManualWide(null);
+        setHoverPreview(null);
+      }
       rawDirtyRef.current = false;
+      rawMarkdownRef.current = note.content_md;
       setTitle(note.title);
       setRawMarkdown(note.content_md);
 
@@ -348,6 +487,7 @@ export function NoteEditor({
       lastLoadedContentFlagRef.current = note.is_content_loaded;
       lastEmittedTitleRef.current = note.title;
       lastEmittedJsonRef.current = note.content_json;
+      lastEmittedMdRef.current = note.content_md;
 
       if (!note.is_content_loaded) return;
 
@@ -376,13 +516,22 @@ export function NoteEditor({
       setTitle(note.title);
     }
 
-    // Same note: only re-apply Tiptap content if cloud/revision restore actually changed content_json
-    if (editor && note.is_content_loaded && note.content_json !== lastEmittedJsonRef.current) {
+    // Same note: never clobber active unsaved raw Markdown edits on external sync
+    if (rawDirtyRef.current || !editor || !note.is_content_loaded) return;
+
+    const jsonChangedExternally = note.content_json !== lastEmittedJsonRef.current;
+    const mdChangedWithEmptyJson =
+      (!note.content_json || note.content_json === '{}') &&
+      note.content_md !== lastEmittedMdRef.current;
+
+    // Same note: re-apply content if cloud/revision restore changed content_json or updated content_md with empty JSON
+    if (jsonChangedExternally || mdChangedWithEmptyJson) {
       const currentEditorJson = JSON.stringify(editor.getJSON());
-      if (note.content_json !== currentEditorJson) {
+      if (mdChangedWithEmptyJson || note.content_json !== currentEditorJson) {
         lastEmittedJsonRef.current = note.content_json;
+        lastEmittedMdRef.current = note.content_md;
+        rawMarkdownRef.current = note.content_md;
         setRawMarkdown(note.content_md);
-        rawDirtyRef.current = false;
         isApplyingExternalRef.current = true;
         const parsedJson = parseSafeJson(note.content_json);
         if (parsedJson) {
@@ -391,6 +540,9 @@ export function NoteEditor({
         } else if (note.content_md) {
           editor.commands.setContent(parseMarkdownToTiptapHtml(note.content_md), false);
           checkWideContent(editor.getJSON());
+        } else {
+          editor.commands.setContent('', false);
+          setHasWideContent(false);
         }
         setIsInTable(editor.isActive('table'));
         queueMicrotask(() => {
@@ -403,29 +555,31 @@ export function NoteEditor({
   // Apply edits made in Raw Markdown mode back into Tiptap only when actually modified
   const prevRawModeRef = useRef(rawMode);
   useEffect(() => {
-    if (prevRawModeRef.current && !rawMode && editor && rawDirtyRef.current) {
+    if (prevRawModeRef.current && !rawMode && editor && !editor.isDestroyed && rawDirtyRef.current) {
       if (rawSyncTimerRef.current) {
         clearTimeout(rawSyncTimerRef.current);
         rawSyncTimerRef.current = null;
       }
+      const latestMd = rawMarkdownRef.current;
       rawDirtyRef.current = false;
       isApplyingExternalRef.current = true;
-      const html = parseMarkdownToTiptapHtml(rawMarkdown);
+      const html = parseMarkdownToTiptapHtml(latestMd);
       editor.commands.setContent(html, false);
       const json = editor.getJSON();
       const contentJson = JSON.stringify(json);
       lastEmittedJsonRef.current = contentJson;
+      lastEmittedMdRef.current = latestMd;
       checkWideContent(json);
       onChangeNoteRef.current(noteIdRef.current, {
         content_json: contentJson,
-        content_md: rawMarkdown,
+        content_md: latestMd,
       });
       queueMicrotask(() => {
         isApplyingExternalRef.current = false;
       });
     }
     prevRawModeRef.current = rawMode;
-  }, [rawMode, rawMarkdown, editor, checkWideContent]);
+  }, [rawMode, editor, checkWideContent]);
 
   const handleTitleChange = (nextTitle: string) => {
     setTitle(nextTitle);
@@ -482,9 +636,13 @@ export function NoteEditor({
 
   const handleRawMarkdownChange = (nextMd: string) => {
     setRawMarkdown(nextMd);
+    rawMarkdownRef.current = nextMd;
     rawDirtyRef.current = true;
     const targetNoteId = noteIdRef.current;
-    onChangeNoteRef.current(targetNoteId, { content_md: nextMd });
+    // Immediately invalidate content_json so switching notes or closing tab within 900ms never loads stale Visual JSON
+    lastEmittedJsonRef.current = '{}';
+    lastEmittedMdRef.current = nextMd;
+    onChangeNoteRef.current(targetNoteId, { content_md: nextMd, content_json: '{}' });
 
     if (rawSyncTimerRef.current) {
       clearTimeout(rawSyncTimerRef.current);
@@ -493,15 +651,23 @@ export function NoteEditor({
       // Debounce Tiptap JSON mirror rebuild so typing in large Raw .md docs stays 60 FPS
       rawSyncTimerRef.current = setTimeout(() => {
         rawSyncTimerRef.current = null;
-        if (noteIdRef.current !== targetNoteId || !rawDirtyRef.current) return;
-        const html = parseMarkdownToTiptapHtml(nextMd);
+        if (noteIdRef.current !== targetNoteId || !rawDirtyRef.current || editor.isDestroyed) {
+          return;
+        }
+        const latestMd = rawMarkdownRef.current;
+        const html = parseMarkdownToTiptapHtml(latestMd);
         isApplyingExternalRef.current = true;
         editor.commands.setContent(html, false);
         const json = editor.getJSON();
         const contentJson = JSON.stringify(json);
         lastEmittedJsonRef.current = contentJson;
-        isApplyingExternalRef.current = false;
-        onChangeNoteRef.current(targetNoteId, { content_md: nextMd, content_json: contentJson });
+        lastEmittedMdRef.current = latestMd;
+        rawDirtyRef.current = false;
+        checkWideContent(json);
+        onChangeNoteRef.current(targetNoteId, { content_md: latestMd, content_json: contentJson });
+        queueMicrotask(() => {
+          isApplyingExternalRef.current = false;
+        });
       }, 900);
     }
   };
@@ -531,25 +697,48 @@ export function NoteEditor({
     e.target.value = '';
     if (!file || !editor) return;
 
+    const targetNoteId = note.id;
     onToast('Compressing image to WebP…');
-    const result = await uploadOrQueueImage(note.id, file, file.name);
-    editor
-      .chain()
-      .focus()
-      .setImage({ src: result.src, alt: file.name.replace(/\.[^/.]+$/, '') })
-      .run();
-    onToast(
-      result.isPending
-        ? 'Image queued offline (WebP) for R2 upload'
-        : 'Image uploaded as WebP to R2',
-    );
+    try {
+      const result = await uploadOrQueueImage(targetNoteId, file, file.name);
+      if (noteIdRef.current !== targetNoteId || editor.isDestroyed) {
+        onToast(
+          result.isPending
+            ? 'Image queued offline for previous note'
+            : 'Image uploaded for previous note',
+        );
+        return;
+      }
+      editor
+        .chain()
+        .focus()
+        .setImage({ src: result.src, alt: file.name.replace(/\.[^/.]+$/, '') })
+        .run();
+      onToast(
+        result.isPending
+          ? 'Image queued offline (WebP) for R2 upload'
+          : 'Image uploaded as WebP to R2',
+      );
+    } catch (err) {
+      console.error('[NoteEditor] Image upload failed:', err);
+      onToast(
+        err instanceof Error && err.message
+          ? `Image upload failed: ${err.message}`
+          : 'Failed to upload image',
+      );
+    }
   };
 
   const handleCopySmallTableMd = async () => {
     const extracted = extractCurrentTableMatrix(editor);
     if (!extracted) return;
-    await navigator.clipboard.writeText(tableToMarkdown(extracted.columns, extracted.rows));
-    onToast('Table copied as Markdown');
+    try {
+      await navigator.clipboard.writeText(tableToMarkdown(extracted.columns, extracted.rows));
+      onToast('Table copied as Markdown');
+    } catch (err) {
+      console.error('[NoteEditor] Copy table Markdown failed:', err);
+      onToast('Failed to copy table as Markdown');
+    }
   };
 
   const handleDownloadSmallTableCsv = () => {
@@ -782,7 +971,7 @@ export function NoteEditor({
       )}
 
       {/* Main Scrollable Writing Canvas (860px default, auto-expands full-width for wide tables/code) */}
-      <div className="flex-1 overflow-y-auto px-5 py-8 sm:px-10">
+      <div ref={scrollContainerRef} className="flex-1 overflow-y-auto px-5 py-8 sm:px-10">
         <div
           className={`mx-auto w-full transition-[max-width] duration-200 ${
             isExpandedWidth ? 'max-w-full' : 'max-w-[860px]'
@@ -794,14 +983,19 @@ export function NoteEditor({
             value={title}
             onFocus={() => {
               isTitleFocusedRef.current = true;
+              titleFocusNoteIdRef.current = note.id;
             }}
-            onBlur={() => {
+            onBlur={(e) => {
               isTitleFocusedRef.current = false;
-              const normalized = title.trim() || 'Untitled';
-              if (normalized !== title) {
+              const targetNoteId = titleFocusNoteIdRef.current ?? note.id;
+              titleFocusNoteIdRef.current = null;
+              if (noteIdRef.current !== targetNoteId) return;
+              const currentValue = e.currentTarget.value;
+              const normalized = currentValue.trim() || 'Untitled';
+              if (normalized !== currentValue) {
                 setTitle(normalized);
                 lastEmittedTitleRef.current = normalized;
-                onChangeNoteRef.current(noteIdRef.current, { title: normalized });
+                onChangeNoteRef.current(targetNoteId, { title: normalized });
               }
             }}
             onKeyDown={(e) => {
@@ -910,7 +1104,7 @@ export function NoteEditor({
                 {hoverPreview && (
                   <WikiLinkHoverCard
                     payload={hoverPreview}
-                    allNotes={allNotes}
+                    wikiLinkIndex={wikiLinkIndex}
                     folderPaths={folderPaths}
                     currentFolderId={note.folder_id}
                   />
@@ -926,27 +1120,22 @@ export function NoteEditor({
 
 function WikiLinkHoverCard({
   payload,
-  allNotes,
+  wikiLinkIndex,
   folderPaths,
   currentFolderId,
 }: {
   payload: WikiLinkHoverPayload;
-  allNotes: LocalNote[];
+  wikiLinkIndex: WikiLinkIndex;
   folderPaths: Map<string, string>;
   currentFolderId: string | null;
 }) {
-  const activeNotes = useMemo(() => allNotes.filter((n) => n.deleted_at === null), [allNotes]);
   const resolved = useMemo(() => {
     if (payload.noteId) {
-      const byId = activeNotes.find((n) => n.id === payload.noteId);
+      const byId = wikiLinkIndex.activeById.get(payload.noteId);
       if (byId) return byId;
     }
-    const candidates = activeNotes.map((n) => ({
-      ...n,
-      folder_path: n.folder_id ? folderPaths.get(n.folder_id) ?? '' : '',
-    }));
-    return resolveWikiLinkTarget(payload.target, candidates, currentFolderId);
-  }, [activeNotes, currentFolderId, folderPaths, payload.noteId, payload.target]);
+    return resolveWikiLinkTarget(payload.target, wikiLinkIndex.activeCandidates, currentFolderId);
+  }, [wikiLinkIndex, currentFolderId, payload.noteId, payload.target]);
 
   const folderPath = resolved?.folder_id ? folderPaths.get(resolved.folder_id) ?? '' : '';
   const para = classifyParaCategory(folderPath, resolved?.title ?? payload.target);
@@ -957,15 +1146,15 @@ function WikiLinkHoverCard({
       : 'Klik untuk membuka catatan ini.'
     : 'Catatan belum dibuat — klik tautan untuk langsung membuatnya.';
 
-  const left = Math.min(Math.max(payload.rect.left, 12), window.innerWidth - 310);
-  const top =
-    payload.rect.bottom + 140 > window.innerHeight
-      ? Math.max(12, payload.rect.top - 128)
-      : payload.rect.bottom + 8;
+  const left = Math.max(12, Math.min(payload.rect.left, window.innerWidth - 300));
+  const flipAbove = payload.rect.bottom + 140 > window.innerHeight && payload.rect.top > 120;
+  const positionStyle: React.CSSProperties = flipAbove
+    ? { left, bottom: Math.max(12, window.innerHeight - payload.rect.top + 8) }
+    : { left, top: Math.max(12, payload.rect.bottom + 8) };
 
   return (
     <div
-      style={{ left, top }}
+      style={positionStyle}
       className="pointer-events-none fixed z-50 w-72 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-elevated)] p-3 shadow-2xl"
     >
       <div className="flex items-center gap-2">

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { Editor } from '@tiptap/react';
 import { FilePlus2, Folder, Link2 } from 'lucide-react';
 import type { LocalNote } from '@/db/dexie';
@@ -16,8 +16,12 @@ interface TriggerState {
   from: number;
   to: number;
   left: number;
-  top: number;
+  top?: number;
+  bottom?: number;
 }
+
+const TRIGGER_REGEX = /\[\[([^\[\]\r\n|\ufffc]*)$/;
+const ESTIMATED_POPUP_HEIGHT = 290;
 
 export function WikiLinkSuggestionOverlay({
   editor,
@@ -27,6 +31,9 @@ export function WikiLinkSuggestionOverlay({
 }: WikiLinkSuggestionOverlayProps) {
   const [trigger, setTrigger] = useState<TriggerState | null>(null);
   const [selectedIdx, setSelectedIdx] = useState(0);
+  const listboxRef = useRef<HTMLDivElement>(null);
+  const listScrollRef = useRef<HTMLDivElement>(null);
+  const blurTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const activeNotes = useMemo(
     () => notes.filter((n) => n.deleted_at === null && n.id !== currentNoteId),
@@ -91,7 +98,24 @@ export function WikiLinkSuggestionOverlay({
   }, [trigger?.query]);
 
   useEffect(() => {
+    setTrigger(null);
+  }, [currentNoteId]);
+
+  useEffect(() => {
+    if (!trigger || totalOptions === 0) return;
+    const activeOption = listScrollRef.current?.querySelector<HTMLElement>('[aria-selected="true"]');
+    activeOption?.scrollIntoView({ block: 'nearest' });
+  }, [selectedIdx, trigger, totalOptions]);
+
+  useEffect(() => {
     if (!editor) return;
+
+    const clearBlurTimer = () => {
+      if (blurTimerRef.current) {
+        clearTimeout(blurTimerRef.current);
+        blurTimerRef.current = null;
+      }
+    };
 
     const updateTrigger = () => {
       if (!editor.isFocused) {
@@ -118,7 +142,7 @@ export function WikiLinkSuggestionOverlay({
       }
 
       const textBefore = $from.parent.textBetween(0, $from.parentOffset, undefined, '\ufffc');
-      const match = textBefore.match(/\[\[([^\[\]\r\n]*)$/);
+      const match = textBefore.match(TRIGGER_REGEX);
       if (!match) {
         setTrigger(null);
         return;
@@ -130,38 +154,102 @@ export function WikiLinkSuggestionOverlay({
 
       try {
         const coords = editor.view.coordsAtPos(selection.from);
-        const left = Math.min(Math.max(coords.left, 12), window.innerWidth - 332);
-        const top = Math.min(coords.bottom + 6, window.innerHeight - 280);
-        setTrigger({ query, from, to, left, top });
+        const left = Math.max(12, Math.min(coords.left, window.innerWidth - 332));
+        const spaceBelow = window.innerHeight - coords.bottom - 12;
+        const spaceAbove = coords.top - 12;
+        const openAbove = spaceBelow < ESTIMATED_POPUP_HEIGHT && spaceAbove > spaceBelow;
+        if (openAbove) {
+          setTrigger({
+            query,
+            from,
+            to,
+            left,
+            bottom: Math.max(12, window.innerHeight - coords.top + 6),
+          });
+        } else {
+          setTrigger({
+            query,
+            from,
+            to,
+            left,
+            top: Math.max(12, coords.bottom + 6),
+          });
+        }
       } catch {
         setTrigger(null);
       }
     };
 
+    const handleBlur = () => {
+      clearBlurTimer();
+      // Defer slightly so mouse interactions using onMouseDown preventDefault don't lose the option
+      blurTimerRef.current = setTimeout(() => {
+        blurTimerRef.current = null;
+        if (!editor.isFocused) {
+          setTrigger(null);
+        }
+      }, 120);
+    };
+
+    const handleFocus = () => {
+      clearBlurTimer();
+    };
+
     editor.on('selectionUpdate', updateTrigger);
     editor.on('update', updateTrigger);
+    editor.on('blur', handleBlur);
+    editor.on('focus', handleFocus);
     return () => {
+      clearBlurTimer();
       editor.off('selectionUpdate', updateTrigger);
       editor.off('update', updateTrigger);
+      editor.off('blur', handleBlur);
+      editor.off('focus', handleFocus);
     };
   }, [editor]);
 
-  const insertWikiLink = (target: string, alias: string | null, noteId: string | null) => {
-    if (!editor || !trigger) return;
-    editor
-      .chain()
-      .focus()
-      .deleteRange({ from: trigger.from, to: trigger.to })
-      .insertContent([
-        {
-          type: 'wikiLink',
-          attrs: { target, alias, noteId },
-        },
-        { type: 'text', text: ' ' },
-      ])
-      .run();
-    setTrigger(null);
-  };
+  useEffect(() => {
+    if (!trigger) return;
+    const handleScroll = (event: Event) => {
+      if (
+        listboxRef.current &&
+        event.target instanceof Node &&
+        listboxRef.current.contains(event.target)
+      ) {
+        return;
+      }
+      setTrigger(null);
+    };
+    const handleResize = () => {
+      setTrigger(null);
+    };
+    window.addEventListener('scroll', handleScroll, true);
+    window.addEventListener('resize', handleResize);
+    return () => {
+      window.removeEventListener('scroll', handleScroll, true);
+      window.removeEventListener('resize', handleResize);
+    };
+  }, [trigger]);
+
+  const insertWikiLink = useCallback(
+    (target: string, alias: string | null, noteId: string | null) => {
+      if (!editor || !trigger) return;
+      editor
+        .chain()
+        .focus()
+        .deleteRange({ from: trigger.from, to: trigger.to })
+        .insertContent([
+          {
+            type: 'wikiLink',
+            attrs: { target, alias, noteId },
+          },
+          { type: 'text', text: ' ' },
+        ])
+        .run();
+      setTrigger(null);
+    },
+    [editor, trigger],
+  );
 
   useEffect(() => {
     if (!trigger || totalOptions === 0) return;
@@ -169,9 +257,11 @@ export function WikiLinkSuggestionOverlay({
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'ArrowDown') {
         event.preventDefault();
+        event.stopPropagation();
         setSelectedIdx((idx) => (idx + 1) % totalOptions);
       } else if (event.key === 'ArrowUp') {
         event.preventDefault();
+        event.stopPropagation();
         setSelectedIdx((idx) => (idx - 1 + totalOptions) % totalOptions);
       } else if (event.key === 'Enter' || event.key === 'Tab') {
         event.preventDefault();
@@ -188,22 +278,38 @@ export function WikiLinkSuggestionOverlay({
         }
       } else if (event.key === 'Escape') {
         event.preventDefault();
+        event.stopPropagation();
         setTrigger(null);
       }
     };
 
     window.addEventListener('keydown', handleKeyDown, true);
     return () => window.removeEventListener('keydown', handleKeyDown, true);
-  }, [trigger, totalOptions, selectedIdx, matches, duplicateTitleSet, showCreateOption, trimmedQuery]);
+  }, [
+    trigger,
+    totalOptions,
+    selectedIdx,
+    matches,
+    duplicateTitleSet,
+    showCreateOption,
+    trimmedQuery,
+    insertWikiLink,
+  ]);
 
   if (!trigger || totalOptions === 0) return null;
 
   return (
     <div
+      ref={listboxRef}
       role="listbox"
       aria-label="Wikilink note suggestions"
-      style={{ left: trigger.left, top: trigger.top }}
-      className="fixed z-50 w-80 overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-elevated)] shadow-2xl"
+      style={{
+        left: trigger.left,
+        top: trigger.top,
+        bottom: trigger.bottom,
+        width: 'min(20rem, calc(100vw - 24px))',
+      }}
+      className="fixed z-50 overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-elevated)] shadow-2xl"
     >
       <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-3 py-1.5 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
         <span className="inline-flex items-center gap-1.5">
@@ -212,7 +318,7 @@ export function WikiLinkSuggestionOverlay({
         </span>
         <span>↵ Pilih</span>
       </div>
-      <div className="max-h-64 overflow-y-auto p-1">
+      <div ref={listScrollRef} className="max-h-64 overflow-y-auto p-1">
         {matches.map((item, idx) => {
           const category = classifyParaCategory(item.path, item.note.title);
           const color = PARA_COLORS[category];
@@ -235,7 +341,7 @@ export function WikiLinkSuggestionOverlay({
               onMouseEnter={() => setSelectedIdx(idx)}
               className={`flex w-full items-start gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors ${
                 isSelected
-                  ? 'bg-[var(--accent-soft)] text-[var(--text-primary)]'
+                  ? 'bg-[var(--accent)]/15 text-[var(--text-primary)]'
                   : 'text-[var(--text-secondary)] hover:bg-[var(--surface-hover)]'
               }`}
             >
@@ -270,7 +376,7 @@ export function WikiLinkSuggestionOverlay({
             onMouseEnter={() => setSelectedIdx(matches.length)}
             className={`mt-0.5 flex w-full items-center gap-2 rounded-lg border-t border-[var(--border-subtle)] px-2.5 py-2 text-left text-xs font-medium transition-colors ${
               selectedIdx === matches.length
-                ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
+                ? 'bg-[var(--accent)]/15 text-[var(--accent)]'
                 : 'text-[var(--text-secondary)] hover:bg-[var(--surface-hover)]'
             }`}
           >

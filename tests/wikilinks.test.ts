@@ -11,6 +11,7 @@ import {
   formatWibDate,
   formatWibTime,
   insertIntoDailyNoteSection,
+  linkFirstUnlinkedMentionOutsideCode,
   replaceWikilinksOnRename,
   resolveWikiLinkTarget,
   updateTiptapJsonWikiLinksOnRename,
@@ -269,5 +270,235 @@ describe('shared/wikilinks — code-block-safe Second Brain parser', () => {
     );
     expect(graph.stats.ghost_links).toBe(1);
     expect(graph.nodes.find((n) => n.id === 'n2')?.excerpt).toBe('Server cached excerpt');
+  });
+
+  it('handles CommonMark backtick info strings, unclosed multi-backtick runs, and buildNoteExcerpt closing fences (P1-12)', () => {
+    const md = [
+      'Here is ```inline code``` and [[After Inline]] on the same line.',
+      'Unclosed ``double then `[[Inside Single]]` and [[Outside After]]',
+      '```js',
+      'const a = "[[Inside Fence]]";',
+      '```not a closing fence',
+      'const b = "[[Still Inside Fence]]";',
+      '```',
+      'Real link [[After Fence]].',
+    ].join('\n');
+
+    const links = extractWikilinks(md);
+    expect(links.map((l) => l.target)).toEqual([
+      'After Inline',
+      'Outside After',
+      'After Fence',
+    ]);
+
+    const excerptMd = [
+      '```js',
+      'secret1()',
+      '```not-closing',
+      'secret2()',
+      '```',
+      'Visible summary line.',
+    ].join('\n');
+    expect(buildNoteExcerpt(excerptMd, 100)).toBe('Visible summary line.');
+
+    // Backtick info string containing backticks must not open a fence for outline extraction
+    const outlineMd = [
+      '```not-a-fence```',
+      '## Real Heading',
+      '```bash',
+      '## Comment Heading',
+      '```not-a-close',
+      '## Still Inside Bash',
+      '```',
+      '## Closing Heading',
+    ].join('\n');
+    expect(extractMarkdownOutline(outlineMd)).toEqual([
+      { level: 2, text: 'Real Heading', index: 0 },
+      { level: 2, text: 'Closing Heading', index: 1 },
+    ]);
+  });
+
+  it('ignores ## headings inside fenced code blocks in insertIntoDailyNoteSection (P2-6)', () => {
+    const md = [
+      '## Log Proyek & Tugas',
+      '```md',
+      '## Inbox / Ide Cepat',
+      'example inside code',
+      '```',
+      '- Existing log item',
+      '',
+      '## Inbox / Ide Cepat',
+      '- Real inbox item',
+    ].join('\n');
+
+    const updated = insertIntoDailyNoteSection(md, 'New idea', 'Inbox / Ide Cepat', '10:00');
+    expect(updated).toContain('## Inbox / Ide Cepat\nexample inside code\n```');
+    expect(updated).toContain('## Inbox / Ide Cepat\n- Real inbox item\n- **10:00** New idea');
+  });
+
+  it('respects oldFolderPath, case-only renames, conflicting noteId, and folder prefixes on rename (P0-3)', () => {
+    const md = 'Compare [[Projects/Overview]], [[1 - Projects/Overview]], [[Areas/Overview]], and [[Overview]].';
+    const res = replaceWikilinksOnRename(md, 'Overview', 'Summary', '1 - Projects');
+    expect(res.changed).toBe(true);
+    // Unrelated folder-qualified link must stay intact
+    expect(res.updated).toContain('[[Areas/Overview]]');
+    // Exact matching folder prefix and unqualified link are updated
+    expect(res.updated).toContain('[[1 - Projects/Summary]]');
+    expect(res.updated).toContain('[[Summary]]');
+    // Partial non-segment folder name mismatch stays intact
+    expect(res.updated).toContain('[[Projects/Overview]]');
+
+    // Root note rename must not rewrite folder-qualified links
+    const rootRes = replaceWikilinksOnRename('[[Areas/Overview]] and [[Overview]]', 'Overview', 'Summary', '');
+    expect(rootRes.updated).toBe('[[Areas/Overview]] and [[Summary]]');
+
+    // Case-only rename is skipped in both Markdown and TipTap JSON
+    const tiptapDoc = JSON.stringify({
+      type: 'doc',
+      content: [
+        {
+          type: 'paragraph',
+          content: [
+            // Pinned to a DIFFERENT noteId -> must NOT be overwritten
+            { type: 'wikiLink', attrs: { target: 'Overview', alias: null, noteId: 'other-id' } },
+            // Pinned to the TARGET noteId with a folder prefix -> preserve prefix
+            { type: 'wikiLink', attrs: { target: '1 - Projects/Overview', alias: null, noteId: 'target-id' } },
+            // Unpinned wrong-folder link -> must NOT be overwritten when oldFolderPath is passed
+            { type: 'wikiLink', attrs: { target: 'Areas/Overview', alias: null, noteId: null } },
+          ],
+        },
+        {
+          type: 'paragraph',
+          content: [
+            { type: 'text', text: 'Raw [[Areas/Overview]] and [[1 - Projects/Overview]]' },
+          ],
+        },
+      ],
+    });
+
+    const caseOnly = updateTiptapJsonWikiLinksOnRename(tiptapDoc, 'Overview', 'overview', 'target-id', '1 - Projects');
+    expect(caseOnly.changed).toBe(false);
+
+    const renamed = updateTiptapJsonWikiLinksOnRename(tiptapDoc, 'Overview', 'Summary', 'target-id', '1 - Projects');
+    expect(renamed.changed).toBe(true);
+    const parsed = JSON.parse(renamed.updated);
+    expect(parsed.content[0].content[0].attrs.target).toBe('Overview');
+    expect(parsed.content[0].content[1].attrs.target).toBe('1 - Projects/Summary');
+    expect(parsed.content[0].content[2].attrs.target).toBe('Areas/Overview');
+    expect(parsed.content[1].content[0].text).toBe('Raw [[Areas/Overview]] and [[1 - Projects/Summary]]');
+  });
+
+  it('protects wikilinks containing * or _ from marked emphasis corruption across chips (P1-13)', () => {
+    const html = parseMarkdownToTiptapHtml('Link [[Note_One]] and [[Note_Two]] plus [[A*B|C*D]] and [[X*Y]]');
+    const doc = new DOMParser().parseFromString(html, 'text/html');
+    const chips = Array.from(doc.querySelectorAll('span[data-type="wiki-link"]'));
+    expect(chips.map((el) => el.getAttribute('data-target'))).toEqual([
+      'Note_One',
+      'Note_Two',
+      'A*B',
+      'X*Y',
+    ]);
+    expect(chips[2].getAttribute('data-alias')).toBe('C*D');
+    expect(doc.querySelectorAll('em').length).toBe(0);
+
+    // Aliased wikilinks inside GFM tables must not split columns
+    const tableHtml = parseMarkdownToTiptapHtml('| Col |\n| --- |\n| [[Alpha|First]] |');
+    expect(tableHtml).toContain('data-target="Alpha"');
+    expect(tableHtml).toContain('data-alias="First"');
+  });
+
+  it('masks URLs in findUnlinkedMentionSnippet, supports Unicode fuzzyWikiKey, and links first safe mention with $ (P2-7, P2-9)', () => {
+    // Non-ASCII titles must not collapse to empty string
+    const candidates = [
+      { id: 'jp1', title: '日本語ノート', folder_id: null },
+      { id: 'ru1', title: 'Заметка дня', folder_id: null },
+    ];
+    expect(resolveWikiLinkTarget('日本語ノート', candidates)?.id).toBe('jp1');
+    expect(resolveWikiLinkTarget('Заметка-дня', candidates)?.id).toBe('ru1');
+
+    // URL targets and bare URLs must not produce false unlinked mention hits
+    expect(findUnlinkedMentionSnippet('Check https://example.com/roadmap/alpha', 'roadmap')).toBeNull();
+    expect(findUnlinkedMentionSnippet('See [docs](https://example.com/roadmap)', 'roadmap')).toBeNull();
+    expect(findUnlinkedMentionSnippet('![img](https://cdn.example.com/roadmap.png)', 'roadmap')).toBeNull();
+    expect(findUnlinkedMentionSnippet('See [roadmap docs](https://example.com/x)', 'roadmap')).not.toBeNull();
+
+    // linkFirstUnlinkedMentionOutsideCode skips code, existing wikilinks, markdown links/images, bare URLs, and handles $ safely
+    const md = [
+      '```js',
+      'const cost = "Price $100";',
+      '```',
+      'Inline `Price $100` and [[Price $100]] and [Price $100](https://example.com/price)',
+      'Image ![Price $100](https://example.com/img.png) and https://example.com/Price$100',
+      'Actual mention: the price $100 is approved, and another Price $100 later.',
+    ].join('\n');
+
+    const linked = linkFirstUnlinkedMentionOutsideCode(md, 'Price $100');
+    expect(linked.changed).toBe(true);
+    expect(linked.updated).toContain('const cost = "Price $100";');
+    expect(linked.updated).toContain('Inline `Price $100` and [[Price $100]] and [Price $100](https://example.com/price)');
+    expect(linked.updated).toContain('Image ![Price $100](https://example.com/img.png)');
+    expect(linked.updated).toContain(
+      'Actual mention: the [[Price $100]] is approved, and another Price $100 later.',
+    );
+  });
+
+  it('re-resolves server ghost:: edges against newly created local notes in buildHybridKnowledgeGraph (P1-21)', () => {
+    const folders: LocalFolder[] = [];
+    const notes: LocalNote[] = [
+      {
+        id: 'n1',
+        folder_id: null,
+        title: 'Index',
+        content_json: '{}',
+        content_md: '',
+        tags: [],
+        is_pinned: false,
+        version: 1,
+        sync_seq: 1,
+        created_at: 1,
+        updated_at: 10,
+        deleted_at: null,
+        is_content_loaded: false,
+      },
+      {
+        id: 'n-new',
+        folder_id: null,
+        title: 'Brand New Note',
+        content_json: '{}',
+        content_md: 'Just created locally',
+        tags: [],
+        is_pinned: false,
+        version: 1,
+        sync_seq: 2,
+        created_at: 2,
+        updated_at: 20,
+        deleted_at: null,
+        is_content_loaded: true,
+      },
+    ];
+
+    const graph = buildHybridKnowledgeGraph(notes, buildLocalFolderPathMap(folders), {
+      nodes: [
+        {
+          id: 'ghost::brand new note',
+          title: 'Brand New Note',
+          folder_id: null,
+          folder_path: '',
+          para_category: 'other',
+          tags: [],
+          is_ghost: true,
+          is_pinned: false,
+          updated_at: 1,
+          excerpt: '',
+          link_count: 1,
+        },
+      ],
+      edges: [{ source: 'n1', target: 'ghost::brand new note', type: 'wikilink' }],
+      stats: { total_notes: 1, total_links: 1, ghost_links: 1, orphan_count: 0 },
+    });
+
+    expect(graph.stats.ghost_links).toBe(0);
+    expect(graph.nodes.some((n) => n.id.startsWith('ghost::'))).toBe(false);
+    expect(graph.edges.some((e) => e.source === 'n1' && e.target === 'n-new')).toBe(true);
   });
 });

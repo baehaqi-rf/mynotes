@@ -1,5 +1,6 @@
-import { useMemo, useState } from 'react';
+import { useId, useMemo, useState } from 'react';
 import {
+  AlertCircle,
   ArrowUpRight,
   Brain,
   FilePlus2,
@@ -9,6 +10,7 @@ import {
   Maximize2,
   Network,
   Sparkles,
+  WifiOff,
   X,
 } from 'lucide-react';
 import type { KnowledgeGraphResponse, NoteLinksResponse } from '@shared/types';
@@ -21,12 +23,14 @@ import type { LocalNote } from '@/db/dexie';
 import { NeuronGraph } from '@/components/NeuronGraph';
 
 export type InspectorTab = 'neuron' | 'links' | 'outline';
+export type NoteLinksStatus = 'loading' | 'ready' | 'offline' | 'error';
 
 interface RightInspectorPanelProps {
   open: boolean;
   activeNote: LocalNote | null;
   graph: KnowledgeGraphResponse;
   noteLinks: NoteLinksResponse | null;
+  noteLinksStatus?: NoteLinksStatus;
   folderPaths: Map<string, string>;
   onClose: () => void;
   onSelectNote: (noteId: string) => void;
@@ -36,11 +40,14 @@ interface RightInspectorPanelProps {
   onOpenFullNeuralMap: () => void;
 }
 
+const TAB_ORDER: InspectorTab[] = ['neuron', 'links', 'outline'];
+
 export function RightInspectorPanel({
   open,
   activeNote,
   graph,
   noteLinks,
+  noteLinksStatus = 'ready',
   folderPaths,
   onClose,
   onSelectNote,
@@ -51,11 +58,16 @@ export function RightInspectorPanel({
 }: RightInspectorPanelProps) {
   const [tab, setTab] = useState<InspectorTab>('neuron');
   const [showLocalClusters, setShowLocalClusters] = useState(true);
+  const tabsIdPrefix = useId();
 
   const headings = useMemo(
     () => (activeNote ? extractMarkdownOutline(activeNote.content_md) : []),
     [activeNote],
   );
+
+  // Guard against stale noteLinks from a previously selected note
+  const validNoteLinks =
+    activeNote && noteLinks && noteLinks.note_id === activeNote.id ? noteLinks : null;
 
   // Merge server backlinks/outgoing with live local graph edges so newly typed links show immediately
   const { liveBacklinks, liveOutgoing } = useMemo(() => {
@@ -69,7 +81,7 @@ export function RightInspectorPanel({
       (e) => e.type === 'wikilink' && e.target === activeNote.id,
     );
     const serverBacklinkMap = new Map(
-      (noteLinks?.backlinks ?? []).map((b) => [b.source_note_id, b]),
+      (validNoteLinks?.backlinks ?? []).map((b) => [b.source_note_id, b]),
     );
     const mergedBacklinks = incomingEdges
       .map((e) => {
@@ -108,9 +120,24 @@ export function RightInspectorPanel({
       liveBacklinks: mergedBacklinks,
       liveOutgoing: mergedOutgoing,
     };
-  }, [activeNote, graph.edges, graph.nodes, noteLinks]);
+  }, [activeNote, graph.edges, graph.nodes, validNoteLinks]);
 
-  const unlinkedMentions = noteLinks?.unlinked_mentions ?? [];
+  const unlinkedMentions = validNoteLinks?.unlinked_mentions ?? [];
+
+  const handleTabKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    const idx = TAB_ORDER.indexOf(tab);
+    if (e.key === 'ArrowRight') {
+      e.preventDefault();
+      const next = TAB_ORDER[(idx + 1) % TAB_ORDER.length];
+      setTab(next);
+      document.getElementById(`${tabsIdPrefix}-tab-${next}`)?.focus();
+    } else if (e.key === 'ArrowLeft') {
+      e.preventDefault();
+      const next = TAB_ORDER[(idx - 1 + TAB_ORDER.length) % TAB_ORDER.length];
+      setTab(next);
+      document.getElementById(`${tabsIdPrefix}-tab-${next}`)?.focus();
+    }
+  };
 
   if (!open) return null;
 
@@ -129,13 +156,23 @@ export function RightInspectorPanel({
     >
       {/* Inspector Header + Tabs */}
       <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-3 py-2">
-        <div className="flex items-center gap-1">
+        <div
+          role="tablist"
+          aria-label="Inspector tabs"
+          onKeyDown={handleTabKeyDown}
+          className="flex items-center gap-1"
+        >
           <button
+            id={`${tabsIdPrefix}-tab-neuron`}
             type="button"
+            role="tab"
+            aria-selected={tab === 'neuron'}
+            aria-controls={`${tabsIdPrefix}-panel-neuron`}
+            tabIndex={tab === 'neuron' ? 0 : -1}
             onClick={() => setTab('neuron')}
             className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition ${
               tab === 'neuron'
-                ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
+                ? 'bg-[var(--accent)]/15 text-[var(--accent)]'
                 : 'text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]'
             }`}
           >
@@ -143,11 +180,16 @@ export function RightInspectorPanel({
             <span>Neuron</span>
           </button>
           <button
+            id={`${tabsIdPrefix}-tab-links`}
             type="button"
+            role="tab"
+            aria-selected={tab === 'links'}
+            aria-controls={`${tabsIdPrefix}-panel-links`}
+            tabIndex={tab === 'links' ? 0 : -1}
             onClick={() => setTab('links')}
             className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition ${
               tab === 'links'
-                ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
+                ? 'bg-[var(--accent)]/15 text-[var(--accent)]'
                 : 'text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]'
             }`}
           >
@@ -160,11 +202,16 @@ export function RightInspectorPanel({
             )}
           </button>
           <button
+            id={`${tabsIdPrefix}-tab-outline`}
             type="button"
+            role="tab"
+            aria-selected={tab === 'outline'}
+            aria-controls={`${tabsIdPrefix}-panel-outline`}
+            tabIndex={tab === 'outline' ? 0 : -1}
             onClick={() => setTab('outline')}
             className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition ${
               tab === 'outline'
-                ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
+                ? 'bg-[var(--accent)]/15 text-[var(--accent)]'
                 : 'text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]'
             }`}
           >
@@ -183,7 +230,12 @@ export function RightInspectorPanel({
       </div>
 
       {/* Tab Content */}
-      <div className="min-h-0 flex-1 overflow-y-auto p-3">
+      <div
+        id={`${tabsIdPrefix}-panel-${tab}`}
+        role="tabpanel"
+        aria-labelledby={`${tabsIdPrefix}-tab-${tab}`}
+        className="min-h-0 flex-1 overflow-y-auto p-3"
+      >
         {tab === 'neuron' && (
           <div className="space-y-3">
             {activeNote && (
@@ -212,24 +264,37 @@ export function RightInspectorPanel({
               </div>
             )}
 
-            <NeuronGraph
-              nodes={graph.nodes}
-              edges={graph.edges}
-              activeNoteId={activeNote?.id ?? null}
-              mode="local"
-              showImplicitClusters={showLocalClusters}
-              onSelectNote={onSelectNote}
-              onCreateGhostNote={onCreateGhostNote}
-              onExpandFull={onOpenFullNeuralMap}
-            />
+            {activeNote ? (
+              <NeuronGraph
+                nodes={graph.nodes}
+                edges={graph.edges}
+                activeNoteId={activeNote.id}
+                mode="local"
+                showImplicitClusters={showLocalClusters}
+                onSelectNote={onSelectNote}
+                onCreateGhostNote={onCreateGhostNote}
+                onExpandFull={onOpenFullNeuralMap}
+              />
+            ) : (
+              <div className="flex h-56 w-full flex-col items-center justify-center rounded-xl border border-dashed border-[var(--border-subtle)] bg-[var(--surface-elevated)] px-4 text-center">
+                <Brain className="mb-2 h-6 w-6 text-[var(--text-muted)]" />
+                <p className="text-xs font-medium text-[var(--text-secondary)]">
+                  Pilih catatan untuk melihat graph lokal
+                </p>
+                <p className="mt-1 text-[10px] text-[var(--text-muted)]">
+                  Atau buka Full Neural Map untuk menjelajahi seluruh catatan.
+                </p>
+              </div>
+            )}
 
             <div className="flex items-center justify-between gap-2">
               <button
                 type="button"
+                aria-pressed={showLocalClusters}
                 onClick={() => setShowLocalClusters((v) => !v)}
                 className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11px] font-medium transition ${
                   showLocalClusters
-                    ? 'border-[var(--accent)]/40 bg-[var(--accent-soft)] text-[var(--accent)]'
+                    ? 'border-[var(--accent)]/40 bg-[var(--accent)]/15 text-[var(--accent)]'
                     : 'border-[var(--border-subtle)] text-[var(--text-secondary)] hover:bg-[var(--surface-hover)]'
                 }`}
               >
@@ -366,44 +431,76 @@ export function RightInspectorPanel({
             {activeNote && (
               <section>
                 <h3 className="mb-2 text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-                  Unlinked Mentions ({unlinkedMentions.length})
+                  Unlinked Mentions
+                  {noteLinksStatus === 'ready' && validNoteLinks
+                    ? ` (${unlinkedMentions.length})`
+                    : ''}
                 </h3>
-                {unlinkedMentions.length === 0 ? (
-                  <p className="text-[11px] text-[var(--text-muted)]">
-                    Tidak ada penyebutan tak tertaut ditemukan.
-                  </p>
-                ) : (
-                  <div className="space-y-1.5">
-                    {unlinkedMentions.map((m) => (
-                      <div
-                        key={m.source_note_id}
-                        className="rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-elevated)] p-2.5"
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <button
-                            type="button"
-                            onClick={() => onSelectNote(m.source_note_id)}
-                            className="truncate text-left text-xs font-semibold text-[var(--text-primary)] hover:text-[var(--accent)]"
-                          >
-                            {m.source_title}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              onLinkUnlinkedMention(m.source_note_id, activeNote.title)
-                            }
-                            className="shrink-0 rounded-md bg-[var(--accent-soft)] px-2 py-0.5 text-[10px] font-semibold text-[var(--accent)] hover:bg-[var(--accent)] hover:text-white"
-                          >
-                            + Link
-                          </button>
-                        </div>
-                        <p className="mt-1 line-clamp-2 text-[11px] text-[var(--text-secondary)]">
-                          {m.context_snippet}
-                        </p>
-                      </div>
-                    ))}
+
+                {noteLinksStatus === 'loading' && (
+                  <div className="space-y-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-elevated)] p-2.5">
+                    <div className="h-3 w-2/3 animate-pulse rounded bg-[var(--surface-hover)]" />
+                    <div className="h-2.5 w-full animate-pulse rounded bg-[var(--surface-hover)]" />
+                    <p className="text-[10px] text-[var(--text-muted)]">
+                      Memuat penyebutan tak tertaut…
+                    </p>
                   </div>
                 )}
+
+                {noteLinksStatus === 'offline' && (
+                  <div className="flex items-start gap-2 rounded-lg border border-dashed border-[var(--border-subtle)] px-3 py-2.5 text-[11px] text-[var(--text-muted)]">
+                    <WifiOff className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                    <span>Offline — penyebutan tak tertaut akan dimuat saat kembali terhubung.</span>
+                  </div>
+                )}
+
+                {noteLinksStatus === 'error' && (
+                  <div
+                    role="alert"
+                    className="flex items-start gap-2 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2.5 text-[11px] text-rose-500"
+                  >
+                    <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                    <span>Gagal memuat penyebutan tak tertaut dari server.</span>
+                  </div>
+                )}
+
+                {noteLinksStatus === 'ready' &&
+                  (unlinkedMentions.length === 0 ? (
+                    <p className="text-[11px] text-[var(--text-muted)]">
+                      Tidak ada penyebutan tak tertaut ditemukan.
+                    </p>
+                  ) : (
+                    <div className="space-y-1.5">
+                      {unlinkedMentions.map((m) => (
+                        <div
+                          key={m.source_note_id}
+                          className="rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-elevated)] p-2.5"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <button
+                              type="button"
+                              onClick={() => onSelectNote(m.source_note_id)}
+                              className="truncate text-left text-xs font-semibold text-[var(--text-primary)] hover:text-[var(--accent)]"
+                            >
+                              {m.source_title}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onLinkUnlinkedMention(m.source_note_id, activeNote.title)
+                              }
+                              className="shrink-0 rounded-md bg-[var(--accent)]/15 px-2 py-0.5 text-[10px] font-semibold text-[var(--accent)] hover:bg-[var(--accent)] hover:text-white"
+                            >
+                              + Link
+                            </button>
+                          </div>
+                          <p className="mt-1 line-clamp-2 text-[11px] text-[var(--text-secondary)]">
+                            {m.context_snippet}
+                          </p>
+                        </div>
+                      ))}
+                    </div>
+                  ))}
               </section>
             )}
           </div>

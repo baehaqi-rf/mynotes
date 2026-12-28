@@ -7,11 +7,13 @@ import type { Env } from '../worker/types';
 function createMockEnv(overrides?: {
   r2Objects?: Map<string, { body: string; contentType: string; uploaded?: Date }>;
   onDbPrepare?: (sql: string, args: unknown[]) => unknown;
-}): { env: Env; deletedR2Keys: string[] } {
+  onR2Put?: (key: string, body: unknown, options?: unknown) => void;
+}): { env: Env; deletedR2Keys: string[]; putR2Keys: string[] } {
   const r2Objects =
     overrides?.r2Objects ??
     new Map<string, { body: string; contentType: string; uploaded?: Date }>();
   const deletedR2Keys: string[] = [];
+  const putR2Keys: string[] = [];
 
   const makeStmt = (sql: string, bound: unknown[] = []): D1PreparedStatement =>
     ({
@@ -27,14 +29,14 @@ function createMockEnv(overrides?: {
       },
       async all<T>() {
         const res = overrides?.onDbPrepare?.(sql, bound);
-        if (res && typeof res === 'object' && 'results' in (res as Record<string, unknown>)) {
-          return {
-            success: true,
-            results: (res as { results: T[] }).results,
-            meta: { changes: 0 },
-          };
-        }
-        return { success: true, results: [] as T[], meta: { changes: 0 } };
+        const obj = res && typeof res === 'object' ? (res as Record<string, unknown>) : null;
+        const results = obj && 'results' in obj ? (obj.results as T[]) : ([] as T[]);
+        const changes = obj && 'changes' in obj ? Number(obj.changes) : 0;
+        return {
+          success: true,
+          results,
+          meta: { changes },
+        };
       },
       async run() {
         const res = overrides?.onDbPrepare?.(sql, bound);
@@ -71,6 +73,11 @@ function createMockEnv(overrides?: {
         },
       };
     },
+    async put(key: string, body: unknown, options?: unknown) {
+      putR2Keys.push(key);
+      overrides?.onR2Put?.(key, body, options);
+      r2Objects.set(key, { body: 'uploaded', contentType: 'application/octet-stream' });
+    },
     async list() {
       const objects = Array.from(r2Objects.entries()).map(([key, val]) => ({
         key,
@@ -94,7 +101,7 @@ function createMockEnv(overrides?: {
     OWNER_EMAIL: 'owner@example.com',
   };
 
-  return { env, deletedR2Keys };
+  return { env, deletedR2Keys, putR2Keys };
 }
 
 describe('Worker API security & resilience', () => {
@@ -202,15 +209,25 @@ describe('Worker API security & resilience', () => {
             ],
           };
         }
-        if (sql.includes('FROM notes') && sql.includes('instr(')) {
-          return { first: args[1] === 'note-1/kept.webp' ? { found: 1 } : null };
+        if (sql.startsWith('SELECT id, content_md, content_json FROM notes')) {
+          return {
+            results: [
+              {
+                id: 'note-2',
+                content_md: '![cross-ref](/api/attachments/note-1%2Fkept.webp)',
+                content_json: '{}',
+              },
+            ],
+          };
         }
-        if (sql.includes('FROM note_revisions') && sql.includes('instr(')) {
-          return { first: null };
+        if (sql.startsWith('SELECT id, content_md, content_json FROM note_revisions')) {
+          return { results: [] };
         }
-        if (sql.startsWith('DELETE FROM attachments WHERE id = ?')) {
-          deletedAttachmentIds.add(String(args[0]));
-          return { changes: 1 };
+        if (sql.startsWith('DELETE FROM attachments WHERE id IN (')) {
+          for (const id of args) {
+            deletedAttachmentIds.add(String(id));
+          }
+          return { changes: args.length };
         }
         if (sql === 'SELECT r2_key FROM attachments') {
           const remaining = [];
@@ -423,5 +440,324 @@ describe('Worker API security & resilience', () => {
     expect(res.status).toBe(400);
     const body = (await res.json()) as { error: string };
     expect(body.error).toBe('bad_request');
+  });
+
+  it('returns 409 Conflict atomically without bumping sync_counter or inserting revisions when version check fails in SQL UPDATE', async () => {
+    const app = createApp();
+    let syncCounterBumped = false;
+    let revisionInserted = false;
+    const serverRow = {
+      id: 'note-race',
+      folder_id: null,
+      title: 'Race',
+      content_json: '{}',
+      content_md: 'v2 body',
+      tags: '[]',
+      is_pinned: 0,
+      version: 2,
+      sync_seq: 10,
+      created_at: 1000,
+      updated_at: 1000,
+      deleted_at: null,
+    };
+
+    const { env } = createMockEnv({
+      onDbPrepare: (sql) => {
+        if (sql.startsWith('SELECT * FROM notes WHERE id = ?')) {
+          return { first: { ...serverRow, version: 1 }, results: [serverRow] };
+        }
+        if (sql.includes('UPDATE notes') && sql.includes('AND version = ?')) {
+          // Simulate another writer incrementing version between SELECT and UPDATE
+          return { changes: 0 };
+        }
+        if (sql.includes('UPDATE sync_counter')) {
+          syncCounterBumped = true;
+          return { changes: 0 };
+        }
+        if (sql.includes('INSERT INTO note_revisions')) {
+          revisionInserted = true;
+          return { changes: 1 };
+        }
+        return undefined;
+      },
+    });
+
+    const res = await app.request(
+      '/api/notes/note-race',
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: 'Stale write', version: 1 }),
+      },
+      env,
+    );
+
+    expect(res.status).toBe(409);
+    const body = (await res.json()) as { error: string; server_note: { version: number } };
+    expect(body.error).toBe('conflict');
+    expect(body.server_note.version).toBe(2);
+    expect(revisionInserted).toBe(false);
+    // sync_counter guard SQL is always emitted in batch with `AND changes() = 1`
+    expect(syncCounterBumped).toBe(true);
+  });
+
+  it('returns propagated_count on PUT /api/notes/:id and folder + empty content_json on POST /api/daily-note', async () => {
+    const app = createApp();
+    let insertedDailyJson = '';
+    const dailyFolder = {
+      id: 'folder-daily',
+      name: 'Daily Notes',
+      parent_id: null,
+      sort_order: 4,
+      sync_seq: 5,
+      created_at: 1000,
+      updated_at: 1000,
+      deleted_at: null,
+    };
+    const existingNote = {
+      id: 'note-1',
+      folder_id: null,
+      title: 'Old Title',
+      content_json: '{}',
+      content_md: 'body',
+      tags: '[]',
+      is_pinned: 0,
+      version: 1,
+      sync_seq: 1,
+      created_at: 1000,
+      updated_at: 1000,
+      deleted_at: null,
+    };
+
+    const { env } = createMockEnv({
+      onDbPrepare: (sql, args) => {
+        if (sql.includes('FROM folders') && sql.includes('LOWER(TRIM(name))')) {
+          return { first: dailyFolder };
+        }
+        if (sql.includes('SELECT * FROM notes') && sql.includes('deleted_at IS NULL AND TRIM(title) = ?')) {
+          return { first: null };
+        }
+        if (sql.startsWith('INSERT INTO notes')) {
+          insertedDailyJson = String(args[3] ?? '');
+          return { changes: 1 };
+        }
+        if (sql.startsWith('SELECT * FROM notes WHERE id = ?')) {
+          const id = String(args[0]);
+          if (id === 'note-1') {
+            return { first: existingNote, results: [{ ...existingNote, version: 2 }] };
+          }
+          return {
+            results: [
+              {
+                ...existingNote,
+                id,
+                folder_id: dailyFolder.id,
+                title: '2026-12-28',
+                content_json: insertedDailyJson,
+                tags: '["daily-note"]',
+              },
+            ],
+          };
+        }
+        if (sql.includes('UPDATE notes')) {
+          return { changes: 1 };
+        }
+        return undefined;
+      },
+    });
+
+    const putRes = await app.request(
+      '/api/notes/note-1',
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ content_md: 'updated', version: 1 }),
+      },
+      env,
+    );
+    expect(putRes.status).toBe(200);
+    const putJson = (await putRes.json()) as { propagated_count?: number };
+    expect(putJson.propagated_count).toBe(0);
+
+    const dailyRes = await app.request(
+      '/api/daily-note',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ date: '2026-12-28' }),
+      },
+      env,
+    );
+    expect(dailyRes.status).toBe(200);
+    const dailyJson = (await dailyRes.json()) as {
+      created: boolean;
+      folder: { id: string; name: string };
+      note: { content_json: string };
+    };
+    expect(dailyJson.created).toBe(true);
+    expect(dailyJson.folder.id).toBe('folder-daily');
+    expect(insertedDailyJson).toBe('{}');
+    expect(dailyJson.note.content_json).toBe('{}');
+  });
+
+  it('validates note_id format, checks note existence before R2 put, streams upload, and cleans up R2 on D1 error', async () => {
+    const app = createApp();
+    let seenPutBody: unknown = null;
+    let shouldFailD1Insert = false;
+
+    const { env, putR2Keys, deletedR2Keys } = createMockEnv({
+      onR2Put: (_key, body) => {
+        seenPutBody = body;
+      },
+      onDbPrepare: (sql, args) => {
+        if (sql.startsWith('SELECT id FROM notes WHERE id = ?')) {
+          return { first: args[0] === 'existing-note' ? { id: 'existing-note' } : null };
+        }
+        if (sql.startsWith('INSERT INTO attachments') && shouldFailD1Insert) {
+          throw new Error('D1 write failed');
+        }
+        return undefined;
+      },
+    });
+
+    // Invalid note_id format -> 400
+    const badForm = new FormData();
+    badForm.append('note_id', '../escape');
+    badForm.append('file', new File(['hello'], 'test.webp', { type: 'image/webp' }));
+    const badRes = await app.request('/api/attachments', { method: 'POST', body: badForm }, env);
+    expect(badRes.status).toBe(400);
+    expect(putR2Keys.length).toBe(0);
+
+    // Missing note -> 404 before R2 put
+    const missingForm = new FormData();
+    missingForm.append('note_id', 'missing-note');
+    missingForm.append('file', new File(['hello'], 'test.webp', { type: 'image/webp' }));
+    const missingRes = await app.request(
+      '/api/attachments',
+      { method: 'POST', body: missingForm },
+      env,
+    );
+    expect(missingRes.status).toBe(404);
+    expect(putR2Keys.length).toBe(0);
+
+    // Valid upload streams ReadableStream
+    const okForm = new FormData();
+    okForm.append('note_id', 'existing-note');
+    okForm.append('file', new File(['hello'], 'test.webp', { type: 'image/webp' }));
+    const okRes = await app.request('/api/attachments', { method: 'POST', body: okForm }, env);
+    expect(okRes.status).toBe(201);
+    expect(putR2Keys.length).toBe(1);
+    expect(seenPutBody).toBeInstanceOf(ReadableStream);
+
+    // D1 insert failure cleans up R2 object
+    shouldFailD1Insert = true;
+    const failForm = new FormData();
+    failForm.append('note_id', 'existing-note');
+    failForm.append('file', new File(['hello'], 'fail.webp', { type: 'image/webp' }));
+    const failRes = await app.request('/api/attachments', { method: 'POST', body: failForm }, env);
+    expect(failRes.status).toBe(500);
+    expect(deletedR2Keys.length).toBe(1);
+    expect(deletedR2Keys[0]).toBe(putR2Keys[1]);
+  });
+
+  it('returns JSON 404 for unknown /api/* routes and uses 4-column bm25 weights in /api/search', async () => {
+    const app = createApp();
+    let seenSearchSql = '';
+    const { env } = createMockEnv({
+      onDbPrepare: (sql) => {
+        if (sql.includes('notes_fts')) seenSearchSql = sql;
+        return { results: [] };
+      },
+    });
+
+    const missingApi = await app.request('/api/does-not-exist', {}, env);
+    expect(missingApi.status).toBe(404);
+    expect(missingApi.headers.get('content-type')).toContain('application/json');
+    const json = (await missingApi.json()) as { error: string };
+    expect(json.error).toBe('not_found');
+
+    const searchRes = await app.request('/api/search?q=cloudflare', {}, env);
+    expect(searchRes.status).toBe(200);
+    expect(seenSearchSql).toContain('bm25(notes_fts, 0.0, 10.0, 2.0, 5.0)');
+  });
+
+  it('supports POST /api/graph/reindex and returns empty graph for unknown focusNoteId', async () => {
+    const app = createApp();
+    const { env } = createMockEnv({
+      onDbPrepare: (sql) => {
+        const s = sql.replace(/\s+/g, ' ').trim();
+        if (s.includes('FROM folders WHERE deleted_at IS NULL')) return { results: [] };
+        if (s.includes('FROM notes WHERE deleted_at IS NULL')) {
+          return {
+            results: [
+              {
+                id: 'n1',
+                title: 'Alpha',
+                folder_id: null,
+                content_md: 'Link to [[Beta]]',
+                tags: '[]',
+                is_pinned: 0,
+                updated_at: 1000,
+              },
+            ],
+          };
+        }
+        return { results: [] };
+      },
+    });
+
+    const reindexRes = await app.request('/api/graph/reindex', { method: 'POST' }, env);
+    expect(reindexRes.status).toBe(200);
+    const reindexJson = (await reindexRes.json()) as { indexed_notes: number; total_links: number };
+    expect(reindexJson.indexed_notes).toBe(1);
+    expect(reindexJson.total_links).toBe(1);
+
+    const graphRes = await app.request('/api/graph?focus=nonexistent-id', {}, env);
+    expect(graphRes.status).toBe(200);
+    const graphJson = (await graphRes.json()) as { nodes: unknown[]; edges: unknown[] };
+    expect(graphJson.nodes).toEqual([]);
+    expect(graphJson.edges).toEqual([]);
+  });
+
+  it('validates real calendar dates in isValidCalendarDate and avoids writing folder on autoCreate=false', async () => {
+    const { isValidCalendarDate, findOrCreateDailyNote } = await import(
+      '../worker/utils/noteLinks'
+    );
+    expect(isValidCalendarDate('2026-02-28')).toBe(true);
+    expect(isValidCalendarDate('2026-02-30')).toBe(false);
+    expect(isValidCalendarDate('2026-13-01')).toBe(false);
+    expect(isValidCalendarDate('2024-02-29')).toBe(true);
+
+    let folderInserted = false;
+    const { env } = createMockEnv({
+      onDbPrepare: (sql) => {
+        if (sql.startsWith('INSERT INTO folders')) folderInserted = true;
+        return { first: null, results: [] };
+      },
+    });
+
+    const res = await findOrCreateDailyNote(env.DB, { dateStr: '2026-02-30', autoCreate: false });
+    expect(res.note).toBeNull();
+    expect(res.created).toBe(false);
+    expect(res.date).not.toBe('2026-02-30');
+    expect(folderInserted).toBe(false);
+  });
+
+  it('clones ASSETS response so security headers can be set on immutable responses', async () => {
+    const app = createApp();
+    const { env } = createMockEnv();
+    env.ASSETS = {
+      async fetch() {
+        return new Response('<html>ok</html>', {
+          status: 200,
+          headers: { 'Content-Type': 'text/html' },
+        });
+      },
+    } as unknown as Fetcher;
+
+    const res = await app.request('/index.html', {}, env);
+    expect(res.status).toBe(200);
+    expect(res.headers.get('X-Content-Type-Options')).toBe('nosniff');
+    expect(res.headers.get('X-Frame-Options')).toBe('DENY');
   });
 });

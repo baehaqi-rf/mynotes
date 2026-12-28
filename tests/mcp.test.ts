@@ -49,14 +49,32 @@ function createInMemoryMcpEnv(overrides?: Partial<Env>) {
     r2_key: string;
     created_at: number;
   }> = [];
+  const noteLinks: Array<{
+    source_note_id: string;
+    target_note_id: string | null;
+    target_title: string;
+    target_norm: string;
+    alias: string | null;
+    context_snippet: string;
+    created_at: number;
+  }> = [];
   const deletedR2Keys: string[] = [];
   let seq = 0;
+  let lastChanges = 0;
+  let forceNextUpdateConflict = false;
+  let lastSeenQueries: string[] = [];
 
   const execSql = (sql: string, bound: unknown[]) => {
     const s = sql.replace(/\s+/g, ' ').trim();
+    lastSeenQueries.push(s);
 
     if (s.startsWith('UPDATE sync_counter SET current_seq = current_seq + 1')) {
+      if (s.includes('changes() = 1') && lastChanges !== 1) {
+        lastChanges = 0;
+        return { results: [], changes: 0 };
+      }
       seq++;
+      lastChanges = 1;
       return { results: [], changes: 1 };
     }
 
@@ -71,6 +89,18 @@ function createInMemoryMcpEnv(overrides?: Partial<Env>) {
         (f) => f.deleted_at === null && f.name.toLowerCase() === target,
       );
       return { first: found ? { id: found.id } : null, results: [] };
+    }
+
+    if (s.includes('FROM folders WHERE deleted_at IS NULL AND LOWER(TRIM(name)) = LOWER(TRIM(?))')) {
+      const target = String(bound[0]).trim().toLowerCase();
+      const parentId = bound[1] ?? null;
+      const found = Array.from(folders.values()).find(
+        (f) =>
+          f.deleted_at === null &&
+          f.name.trim().toLowerCase() === target &&
+          (f.parent_id ?? null) === (parentId ?? null),
+      );
+      return { first: found ?? null, results: found ? [found] : [] };
     }
 
     if (s.startsWith('SELECT parent_id FROM folders WHERE id = ?')) {
@@ -97,6 +127,7 @@ function createInMemoryMcpEnv(overrides?: Partial<Env>) {
         updated_at,
         deleted_at: null,
       });
+      lastChanges = 1;
       return { results: [], changes: 1 };
     }
 
@@ -138,7 +169,8 @@ function createInMemoryMcpEnv(overrides?: Partial<Env>) {
         f.updated_at = updated_at;
         f.sync_seq = seq;
       }
-      return { results: [], changes: 1 };
+      lastChanges = f ? 1 : 0;
+      return { results: [], changes: lastChanges };
     }
 
     if (s.startsWith('UPDATE folders SET deleted_at = ?, updated_at = ?')) {
@@ -149,7 +181,8 @@ function createInMemoryMcpEnv(overrides?: Partial<Env>) {
         f.updated_at = updated_at;
         f.sync_seq = seq;
       }
-      return { results: [], changes: 1 };
+      lastChanges = f ? 1 : 0;
+      return { results: [], changes: lastChanges };
     }
 
     if (s.startsWith('UPDATE folders SET parent_id = ?, updated_at = ?')) {
@@ -160,34 +193,47 @@ function createInMemoryMcpEnv(overrides?: Partial<Env>) {
         f.updated_at = updated_at;
         f.sync_seq = seq;
       }
-      return { results: [], changes: 1 };
+      lastChanges = f ? 1 : 0;
+      return { results: [], changes: lastChanges };
     }
 
     if (s.startsWith('INSERT INTO notes')) {
-      const [id, folder_id, title, content_md, tags, is_pinned, created_at, updated_at] = bound as [
-        string,
-        string | null,
-        string,
-        string,
-        string,
-        number,
-        number,
-        number,
-      ];
-      notes.set(id, {
-        id,
-        folder_id,
-        title,
-        content_json: '{}',
-        content_md,
-        tags,
-        is_pinned,
-        version: 1,
-        sync_seq: seq,
-        created_at,
-        updated_at,
-        deleted_at: null,
-      });
+      if (s.includes("'{}'")) {
+        const [id, folder_id, title, content_md, tags, is_pinned, created_at, updated_at] =
+          bound as [string, string | null, string, string, string, number, number, number];
+        notes.set(id, {
+          id,
+          folder_id,
+          title,
+          content_json: '{}',
+          content_md,
+          tags,
+          is_pinned,
+          version: 1,
+          sync_seq: seq,
+          created_at,
+          updated_at,
+          deleted_at: null,
+        });
+      } else {
+        const [id, folder_id, title, content_json, content_md, tags, created_at, updated_at] =
+          bound as [string, string | null, string, string, string, string, number, number];
+        notes.set(id, {
+          id,
+          folder_id,
+          title,
+          content_json,
+          content_md,
+          tags,
+          is_pinned: 0,
+          version: 1,
+          sync_seq: seq,
+          created_at,
+          updated_at,
+          deleted_at: null,
+        });
+      }
+      lastChanges = 1;
       return { results: [], changes: 1 };
     }
 
@@ -214,6 +260,7 @@ function createInMemoryMcpEnv(overrides?: Partial<Env>) {
           created_at: Number(rest[3]),
         });
       }
+      lastChanges = 1;
       return { results: [], changes: 1 };
     }
 
@@ -224,20 +271,128 @@ function createInMemoryMcpEnv(overrides?: Partial<Env>) {
     if (s.startsWith('SELECT title, content_md, created_at FROM note_revisions WHERE note_id = ?')) {
       const list = revisions
         .filter((r) => r.note_id === bound[0])
-        .sort((a, b) => b.created_at - a.created_at);
+        .sort((a, b) => b.created_at - a.created_at || b.version - a.version);
       return { first: list[0] ?? null, results: list };
     }
 
     if (s.startsWith('SELECT id, note_id, title, content_md, version, created_at FROM note_revisions WHERE note_id = ?')) {
       const list = revisions
         .filter((r) => r.note_id === bound[0])
-        .sort((a, b) => b.created_at - a.created_at);
+        .sort((a, b) => b.created_at - a.created_at || b.version - a.version);
       return { results: list };
+    }
+
+    if (s.startsWith('DELETE FROM note_links WHERE source_note_id = ?')) {
+      const sourceId = String(bound[0]);
+      for (let i = noteLinks.length - 1; i >= 0; i--) {
+        if (noteLinks[i].source_note_id === sourceId) noteLinks.splice(i, 1);
+      }
+      return { results: [], changes: 1 };
+    }
+
+    if (s.startsWith('INSERT INTO note_links')) {
+      const [
+        source_note_id,
+        target_note_id,
+        target_title,
+        target_norm,
+        alias,
+        context_snippet,
+        created_at,
+      ] = bound as [string, string | null, string, string, string | null, string, number];
+      noteLinks.push({
+        source_note_id,
+        target_note_id,
+        target_title,
+        target_norm,
+        alias,
+        context_snippet,
+        created_at,
+      });
+      return { results: [], changes: 1 };
+    }
+
+    if (s.startsWith('UPDATE note_links SET target_note_id = NULL WHERE target_note_id = ?')) {
+      const tid = String(bound[0]);
+      for (const l of noteLinks) {
+        if (l.target_note_id === tid) l.target_note_id = null;
+      }
+      return { results: [], changes: 1 };
+    }
+
+    if (s.startsWith('UPDATE note_links SET target_note_id = ?')) {
+      const [tid, srcExclude, norm] = bound as [string, string, string];
+      for (const l of noteLinks) {
+        if (l.target_note_id === null && l.source_note_id !== srcExclude && l.target_norm === norm) {
+          l.target_note_id = tid;
+        }
+      }
+      return { results: [], changes: 1 };
+    }
+
+    if (s.startsWith('SELECT DISTINCT n.id, n.title, n.folder_id, n.content_json, n.content_md, n.version FROM note_links l')) {
+      const [excludeId, targetId, oldNorm] = bound as [string, string, string];
+      const matchingSourceIds = new Set(
+        noteLinks
+          .filter(
+            (l) =>
+              l.source_note_id !== excludeId &&
+              (l.target_note_id === targetId ||
+                (l.target_note_id === null && l.target_norm === oldNorm)),
+          )
+          .map((l) => l.source_note_id),
+      );
+      const rows = Array.from(matchingSourceIds)
+        .map((sid) => notes.get(sid))
+        .filter((n): n is NoteRow => Boolean(n && n.deleted_at === null))
+        .map((n) => ({
+          id: n.id,
+          title: n.title,
+          folder_id: n.folder_id,
+          content_json: n.content_json,
+          content_md: n.content_md,
+          version: n.version,
+        }));
+      return { results: rows };
+    }
+
+    if (s.startsWith('UPDATE notes SET content_md = ?, content_json = ?, version = version + 1')) {
+      const [content_md, content_json, updated_at, id] = bound as [string, string, number, string];
+      const n = notes.get(id);
+      if (n) {
+        n.content_md = content_md;
+        n.content_json = content_json;
+        n.version += 1;
+        n.sync_seq = seq;
+        n.updated_at = updated_at;
+      }
+      lastChanges = n ? 1 : 0;
+      return { results: [], changes: lastChanges };
+    }
+
+    if (s.startsWith('SELECT * FROM notes WHERE deleted_at IS NULL AND TRIM(title) = ?')) {
+      const [title, preferFolderId] = bound as [string, string];
+      const candidates = Array.from(notes.values())
+        .filter((n) => n.deleted_at === null && n.title.trim() === title)
+        .sort(
+          (a, b) =>
+            (b.folder_id === preferFolderId ? 1 : 0) -
+              (a.folder_id === preferFolderId ? 1 : 0) || b.updated_at - a.updated_at,
+        );
+      return { first: candidates[0] ?? null, results: candidates };
     }
 
     if (s.startsWith('SELECT * FROM notes WHERE id = ?')) {
       const n = notes.get(String(bound[0]));
       return { first: n ?? null, results: n ? [n] : [] };
+    }
+
+    if (s.startsWith('SELECT id, title, folder_id FROM notes WHERE deleted_at IS NULL')) {
+      return {
+        results: Array.from(notes.values())
+          .filter((n) => n.deleted_at === null)
+          .map((n) => ({ id: n.id, title: n.title, folder_id: n.folder_id })),
+      };
     }
 
     if (s.startsWith('SELECT id FROM notes WHERE folder_id = ?')) {
@@ -254,9 +409,65 @@ function createInMemoryMcpEnv(overrides?: Partial<Env>) {
       return { results: rows };
     }
 
-    if (s.startsWith('SELECT id, folder_id, title, content_md, tags, is_pinned, version, sync_seq, created_at, updated_at, deleted_at FROM notes')) {
+    if (s.startsWith('SELECT folder_id FROM notes WHERE id = ?')) {
+      const n = notes.get(String(bound[0]));
+      return { first: n ? { folder_id: n.folder_id } : null, results: [] };
+    }
+
+    if (s.includes('SUBSTR(content_md, 1, 600) AS content_md') && s.includes('NOT EXISTS')) {
+      const limit = Number(bound[0] ?? 30);
+      const orphans = Array.from(notes.values())
+        .filter((n) => {
+          if (n.deleted_at !== null) return false;
+          const norm = n.title.trim().toLowerCase();
+          return !noteLinks.some(
+            (l) =>
+              l.source_note_id === n.id ||
+              l.target_note_id === n.id ||
+              (l.target_note_id === null && l.target_norm === norm),
+          );
+        })
+        .sort((a, b) => b.updated_at - a.updated_at)
+        .slice(0, limit)
+        .map((n) => ({
+          ...n,
+          content_md: n.content_md.slice(0, 600),
+        }));
+      return { results: orphans };
+    }
+
+    if (s.startsWith('SELECT COUNT(*) AS total FROM notes n WHERE n.deleted_at IS NULL AND NOT EXISTS')) {
+      const total = Array.from(notes.values()).filter((n) => {
+        if (n.deleted_at !== null) return false;
+        const norm = n.title.trim().toLowerCase();
+        return !noteLinks.some(
+          (l) =>
+            l.source_note_id === n.id ||
+            l.target_note_id === n.id ||
+            (l.target_note_id === null && l.target_norm === norm),
+        );
+      }).length;
+      return { results: [{ total }] };
+    }
+
+    if (s.includes("TRIM(title) GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'")) {
+      const limit = Number(bound[0] ?? 7);
+      const rows = Array.from(notes.values())
+        .filter((n) => n.deleted_at === null && /^\d{4}-\d{2}-\d{2}$/.test(n.title.trim()))
+        .sort((a, b) => b.title.localeCompare(a.title))
+        .slice(0, limit);
+      return { results: rows };
+    }
+
+    if (
+      s.startsWith(
+        'SELECT id, folder_id, title, SUBSTR(content_md, 1, 600) AS content_md, tags, is_pinned, version, sync_seq, created_at, updated_at, deleted_at FROM notes',
+      )
+    ) {
       const onlyActive = s.includes('WHERE deleted_at IS NULL');
-      const rows = Array.from(notes.values()).filter((n) => !onlyActive || n.deleted_at === null);
+      const rows = Array.from(notes.values())
+        .filter((n) => !onlyActive || n.deleted_at === null)
+        .map((n) => ({ ...n, content_md: n.content_md.slice(0, 600) }));
       return { results: rows };
     }
 
@@ -272,20 +483,51 @@ function createInMemoryMcpEnv(overrides?: Partial<Env>) {
     }
 
     if (s.startsWith('UPDATE notes SET folder_id = ?, title = ?, content_json = ?, content_md = ?')) {
-      const [folder_id, title, content_json, content_md, tags, is_pinned, version, updated_at, id] =
-        bound as [string | null, string, string, string, string, number, number, number, string];
+      const [
+        folder_id,
+        title,
+        content_json,
+        content_md,
+        tags,
+        is_pinned,
+        version,
+        updated_at,
+        id,
+        expectedVersion,
+      ] = bound as [
+        string | null,
+        string,
+        string,
+        string,
+        string,
+        number,
+        number,
+        number,
+        string,
+        number | undefined,
+      ];
       const n = notes.get(id);
-      if (n) {
-        n.folder_id = folder_id;
-        n.title = title;
-        n.content_json = content_json;
-        n.content_md = content_md;
-        n.tags = tags;
-        n.is_pinned = is_pinned;
-        n.version = version;
-        n.updated_at = updated_at;
-        n.sync_seq = seq;
+      if (forceNextUpdateConflict && n) {
+        forceNextUpdateConflict = false;
+        n.version += 1;
+        n.content_md += '\nconcurrent edit';
+        lastChanges = 0;
+        return { results: [], changes: 0 };
       }
+      if (!n || (s.includes('AND version = ?') && n.version !== expectedVersion)) {
+        lastChanges = 0;
+        return { results: [], changes: 0 };
+      }
+      n.folder_id = folder_id;
+      n.title = title;
+      n.content_json = content_json;
+      n.content_md = content_md;
+      n.tags = tags;
+      n.is_pinned = is_pinned;
+      n.version = version;
+      n.updated_at = updated_at;
+      n.sync_seq = seq + 1;
+      lastChanges = 1;
       return { results: [], changes: 1 };
     }
 
@@ -297,18 +539,21 @@ function createInMemoryMcpEnv(overrides?: Partial<Env>) {
         n.updated_at = updated_at;
         n.sync_seq = seq;
       }
-      return { results: [], changes: 1 };
+      lastChanges = n ? 1 : 0;
+      return { results: [], changes: lastChanges };
     }
 
-    if (s.startsWith('UPDATE notes SET deleted_at = NULL, updated_at = ?')) {
-      const [updated_at, id] = bound as [number, string];
+    if (s.startsWith('UPDATE notes SET deleted_at = NULL, folder_id = ?, updated_at = ?')) {
+      const [folder_id, updated_at, id] = bound as [string | null, number, string];
       const n = notes.get(id);
       if (n) {
         n.deleted_at = null;
+        n.folder_id = folder_id;
         n.updated_at = updated_at;
         n.sync_seq = seq;
       }
-      return { results: [], changes: 1 };
+      lastChanges = n ? 1 : 0;
+      return { results: [], changes: lastChanges };
     }
 
     if (s.startsWith('UPDATE notes SET folder_id = NULL, updated_at = ?')) {
@@ -319,11 +564,13 @@ function createInMemoryMcpEnv(overrides?: Partial<Env>) {
         n.updated_at = updated_at;
         n.sync_seq = seq;
       }
-      return { results: [], changes: 1 };
+      lastChanges = n ? 1 : 0;
+      return { results: [], changes: lastChanges };
     }
 
     if (s.startsWith('DELETE FROM notes WHERE id = ?')) {
       notes.delete(String(bound[0]));
+      lastChanges = 1;
       return { results: [], changes: 1 };
     }
 
@@ -393,7 +640,19 @@ function createInMemoryMcpEnv(overrides?: Partial<Env>) {
     ...overrides,
   };
 
-  return { env, folders, notes, attachments, deletedR2Keys };
+  return {
+    env,
+    folders,
+    notes,
+    revisions,
+    noteLinks,
+    attachments,
+    deletedR2Keys,
+    getSeenQueries: () => lastSeenQueries,
+    triggerNextUpdateConflict: () => {
+      forceNextUpdateConflict = true;
+    },
+  };
 }
 
 async function rpc(
@@ -638,5 +897,327 @@ describe('MyNotes Streamable HTTP MCP Server (/mcp)', () => {
     const delFolder = await callTool('delete_folder', { folder_id: rootFolderId });
     expect(delFolder.data.deleted).toBe(true);
     expect(delFolder.data.reparented_subfolders).toBe(1);
+  });
+
+  it('enforces notes:write scope on mutating tools and auto-creating get_daily_note', async () => {
+    const { Hono } = await import('hono');
+    const { handleMcpRequest } = await import('../worker/mcp/server');
+    const { env } = createInMemoryMcpEnv();
+
+    const scopedApp = new Hono<{ Bindings: Env; Variables: { userEmail: string; mcpScopes?: string[] } }>();
+    scopedApp.use('/mcp', async (c, next) => {
+      c.set('userEmail', 'owner@example.com');
+      c.set('mcpScopes', ['notes:read']);
+      await next();
+    });
+    scopedApp.all('/mcp', handleMcpRequest);
+
+    const callScoped = async (name: string, args: Record<string, unknown> = {}) => {
+      const res = await scopedApp.request(
+        '/mcp',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'tools/call',
+            params: { name, arguments: args },
+          }),
+        },
+        env,
+      );
+      const json = (await res.json()) as {
+        result: { content: Array<{ text: string }>; isError?: boolean };
+      };
+      return { isError: Boolean(json.result.isError), text: json.result.content[0].text };
+    };
+
+    // Read-only tools succeed
+    expect((await callScoped('list_notes')).isError).toBe(false);
+    expect((await callScoped('get_daily_note', { auto_create: false })).isError).toBe(false);
+
+    // Mutating tools & auto-creating get_daily_note are blocked
+    for (const toolName of [
+      'create_note',
+      'update_note',
+      'append_to_note',
+      'delete_note',
+      'restore_note',
+      'create_folder',
+      'update_folder',
+      'delete_folder',
+      'append_daily_note',
+    ]) {
+      const res = await callScoped(toolName, {});
+      expect(res.isError).toBe(true);
+      expect(res.text).toBe('Insufficient scope: notes:write required');
+    }
+    const autoDaily = await callScoped('get_daily_note', { auto_create: true });
+    expect(autoDaily.isError).toBe(true);
+    expect(autoDaily.text).toBe('Insufficient scope: notes:write required');
+  });
+
+  it('preserves rich content_json on unchanged content_md, retries append conflicts, validates explicit folders, and resyncs links on restore', async () => {
+    const app = createApp();
+    const { env, notes, noteLinks, triggerNextUpdateConflict } = createInMemoryMcpEnv();
+
+    const callTool = async (name: string, args: Record<string, unknown> = {}) => {
+      const res = await rpc(app, env, {
+        jsonrpc: '2.0',
+        id: Math.random(),
+        method: 'tools/call',
+        params: { name, arguments: args },
+      });
+      const json = (await res.json()) as {
+        result: { content: Array<{ text: string }>; isError?: boolean };
+      };
+      return {
+        isError: Boolean(json.result.isError),
+        rawText: json.result.content[0].text,
+        data: json.result.isError ? null : JSON.parse(json.result.content[0].text),
+      };
+    };
+
+    // Invalid explicit folder returns explicit toolError
+    const badCreate = await callTool('create_note', { title: 'Oops', folder_id: 'does-not-exist' });
+    expect(badCreate.isError).toBe(true);
+    expect(badCreate.rawText).toContain('Folder not found');
+
+    const badFolder = await callTool('create_folder', { name: 'Sub', parent_id: 'no-parent' });
+    expect(badFolder.isError).toBe(true);
+    expect(badFolder.rawText).toContain('Parent folder not found');
+
+    const folderRes = await callTool('create_folder', { name: 'Workspace' });
+    const folderId = folderRes.data.folder.id as string;
+
+    const noteA = await callTool('create_note', {
+      title: 'Note A',
+      content_md: 'See [[Note B]]',
+      folder_id: folderId,
+    });
+    const noteAId = noteA.data.note.id as string;
+
+    // P0-7: Sending identical content_md must NOT wipe rich content_json
+    notes.get(noteAId)!.content_json = '{"type":"doc","content":[{"type":"dataGrid"}]}';
+    const noopMd = await callTool('update_note', {
+      note_id: noteAId,
+      content_md: 'See [[Note B]]',
+      title: 'Note A Renamed',
+    });
+    expect(noopMd.isError).toBe(false);
+    expect(notes.get(noteAId)!.content_json).toContain('dataGrid');
+
+    // P1-4: append_to_note retries on concurrent version conflict
+    triggerNextUpdateConflict();
+    const appendRes = await callTool('append_to_note', {
+      note_id: noteAId,
+      markdown: 'Appended line',
+    });
+    expect(appendRes.isError).toBe(false);
+    expect(notes.get(noteAId)!.content_md).toContain('concurrent edit');
+    expect(notes.get(noteAId)!.content_md).toContain('Appended line');
+
+    // P1-5 & P2-9: Delete note + folder, then restore_note clears deleted folder_id and re-syncs note_links
+    await callTool('delete_note', { note_id: noteAId });
+    expect(noteLinks.filter((l) => l.source_note_id === noteAId).length).toBe(0);
+    await callTool('delete_folder', { folder_id: folderId });
+    // Simulate note still pointing at deleted folder before restore
+    notes.get(noteAId)!.folder_id = folderId;
+
+    const restored = await callTool('restore_note', { note_id: noteAId });
+    expect(restored.isError).toBe(false);
+    expect(restored.data.folder_id).toBeNull();
+    expect(noteLinks.some((l) => l.source_note_id === noteAId && l.target_norm === 'note b')).toBe(
+      true,
+    );
+  });
+
+  it('uses exact GLOB for get_recent_daily_notes, SQL NOT EXISTS for find_orphan_notes, O(F+N) list_folders, and safe JSON-RPC batch/URI handling', async () => {
+    const app = createApp();
+    const { env, getSeenQueries } = createInMemoryMcpEnv();
+
+    const callTool = async (name: string, args: Record<string, unknown> = {}) => {
+      const res = await rpc(app, env, {
+        jsonrpc: '2.0',
+        id: Math.random(),
+        method: 'tools/call',
+        params: { name, arguments: args },
+      });
+      const json = (await res.json()) as {
+        result: { content: Array<{ text: string }>; isError?: boolean };
+      };
+      return {
+        isError: Boolean(json.result.isError),
+        data: json.result.isError ? null : JSON.parse(json.result.content[0].text),
+      };
+    };
+
+    const parent = await callTool('create_folder', { name: 'Root' });
+    const child = await callTool('create_folder', { name: 'Child', parent_id: parent.data.folder.id });
+    await callTool('create_note', { title: '2026-12-28', content_md: 'Daily', folder_id: child.data.folder.id });
+    await callTool('create_note', { title: '2026-12-28 Notes', content_md: 'Not daily', folder_id: child.data.folder.id });
+
+    const listFoldersRes = await callTool('list_folders');
+    const rootEntry = listFoldersRes.data.folders.find((f: { id: string }) => f.id === parent.data.folder.id);
+    expect(rootEntry.direct_note_count).toBe(0);
+    expect(rootEntry.total_note_count).toBe(2);
+
+    const dailyRes = await callTool('get_recent_daily_notes', { days: 7 });
+    expect(dailyRes.data.count).toBe(1);
+    expect(dailyRes.data.daily_notes[0].date).toBe('2026-12-28');
+
+    const orphansRes = await callTool('find_orphan_notes', { limit: 10 });
+    expect(orphansRes.data.total_orphans).toBe(2);
+    expect(getSeenQueries().some((q) => q.includes('NOT EXISTS'))).toBe(true);
+
+    // P2-7: Batch cap > 20 rejected
+    const tooLargeBatch = Array.from({ length: 21 }, (_, i) => ({
+      jsonrpc: '2.0',
+      id: i,
+      method: 'ping',
+    }));
+    const capRes = await rpc(app, env, tooLargeBatch);
+    expect(capRes.status).toBe(400);
+    const capJson = (await capRes.json()) as { error: { code: number } };
+    expect(capJson.error.code).toBe(-32600);
+
+    // Null / primitive batch entries return -32600 without crashing valid entries
+    const mixedBatch = await rpc(app, env, [null, 'bad', { jsonrpc: '2.0', id: 7, method: 'ping' }]);
+    expect(mixedBatch.status).toBe(200);
+    const mixedJson = (await mixedBatch.json()) as Array<{ error?: { code: number }; result?: unknown }>;
+    expect(mixedJson[0].error?.code).toBe(-32600);
+    expect(mixedJson[1].error?.code).toBe(-32600);
+    expect(mixedJson[2].result).toEqual({});
+
+    // Malformed URI encoding returns clean error instead of crashing
+    const badUriRes = await rpc(app, env, {
+      jsonrpc: '2.0',
+      id: 42,
+      method: 'resources/read',
+      params: { uri: 'mynotes://notes/%E0%A4%A' },
+    });
+    const badUriJson = (await badUriRes.json()) as { error: { message: string } };
+    expect(badUriJson.error.message).toBe('Invalid resource URI encoding');
+  });
+
+  it('propagates rename only to matching note/folder prefix without clobbering duplicate titles in other folders', async () => {
+    const { propagateNoteRenameLinks } = await import('../worker/utils/noteLinks');
+    const { env, folders, notes, noteLinks } = createInMemoryMcpEnv();
+
+    folders.set('f-proj', {
+      id: 'f-proj',
+      name: 'Projects',
+      parent_id: null,
+      sort_order: 0,
+      sync_seq: 1,
+      created_at: 1,
+      updated_at: 1,
+      deleted_at: null,
+    });
+    folders.set('f-area', {
+      id: 'f-area',
+      name: 'Areas',
+      parent_id: null,
+      sort_order: 1,
+      sync_seq: 2,
+      created_at: 1,
+      updated_at: 1,
+      deleted_at: null,
+    });
+
+    notes.set('n-proj-ov', {
+      id: 'n-proj-ov',
+      folder_id: 'f-proj',
+      title: 'Overview',
+      content_json: '{}',
+      content_md: 'Project overview',
+      tags: '[]',
+      is_pinned: 0,
+      version: 1,
+      sync_seq: 3,
+      created_at: 1,
+      updated_at: 1,
+      deleted_at: null,
+    });
+    notes.set('n-area-ov', {
+      id: 'n-area-ov',
+      folder_id: 'f-area',
+      title: 'Overview',
+      content_json: '{}',
+      content_md: 'Area overview',
+      tags: '[]',
+      is_pinned: 0,
+      version: 1,
+      sync_seq: 4,
+      created_at: 1,
+      updated_at: 1,
+      deleted_at: null,
+    });
+    notes.set('n-ref-proj', {
+      id: 'n-ref-proj',
+      folder_id: null,
+      title: 'Ref Project',
+      content_json: '{}',
+      content_md: 'Check [[Projects/Overview]] here',
+      tags: '[]',
+      is_pinned: 0,
+      version: 1,
+      sync_seq: 5,
+      created_at: 1,
+      updated_at: 1,
+      deleted_at: null,
+    });
+    notes.set('n-ref-area', {
+      id: 'n-ref-area',
+      folder_id: null,
+      title: 'Ref Area',
+      content_json: '{}',
+      content_md: 'Check [[Areas/Overview]] here',
+      tags: '[]',
+      is_pinned: 0,
+      version: 1,
+      sync_seq: 6,
+      created_at: 1,
+      updated_at: 1,
+      deleted_at: null,
+    });
+
+    noteLinks.push(
+      {
+        source_note_id: 'n-ref-proj',
+        target_note_id: 'n-proj-ov',
+        target_title: 'Projects/Overview',
+        target_norm: 'projects/overview',
+        alias: null,
+        context_snippet: 'Check [[Projects/Overview]] here',
+        created_at: 1,
+      },
+      {
+        source_note_id: 'n-ref-area',
+        target_note_id: 'n-area-ov',
+        target_title: 'Areas/Overview',
+        target_norm: 'areas/overview',
+        alias: null,
+        context_snippet: 'Check [[Areas/Overview]] here',
+        created_at: 1,
+      },
+    );
+
+    const updatedCount = await propagateNoteRenameLinks(
+      env.DB,
+      'n-proj-ov',
+      'Overview',
+      'Project Summary',
+      'Projects',
+    );
+    expect(updatedCount).toBe(1);
+    expect(notes.get('n-ref-proj')!.content_md).toBe('Check [[Projects/Project Summary]] here');
+    // Unrelated Areas/Overview note must remain untouched
+    expect(notes.get('n-ref-area')!.content_md).toBe('Check [[Areas/Overview]] here');
+    // note_links must preserve folder prefix and not create duplicates
+    const projLinks = noteLinks.filter((l) => l.source_note_id === 'n-ref-proj');
+    expect(projLinks.length).toBe(1);
+    expect(projLinks[0].target_title).toBe('Projects/Project Summary');
   });
 });

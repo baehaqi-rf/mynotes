@@ -95,21 +95,57 @@ async function readStreamWithLimit(
   return concatBytes(chunks, total);
 }
 
+function estimateBase64DecodedBytes(base64: string): number {
+  let nonWs = 0;
+  let lastNonWs = 0;
+  let prevNonWs = 0;
+  for (let i = 0; i < base64.length; i++) {
+    const code = base64.charCodeAt(i);
+    if (code === 32 || code === 9 || code === 10 || code === 13 || code === 12 || code === 11) {
+      continue;
+    }
+    nonWs++;
+    prevNonWs = lastNonWs;
+    lastNonWs = code;
+  }
+  if (nonWs === 0) return 0;
+  let padding = 0;
+  if (lastNonWs === 61) padding++;
+  if (prevNonWs === 61) padding++;
+  return Math.max(0, Math.floor((nonWs * 3) / 4) - padding);
+}
+
 async function runTransformStream(
   input: Uint8Array,
   stream: CompressionStream | DecompressionStream,
   maxOutputBytes: number,
 ): Promise<Uint8Array> {
   const writer = stream.writable.getWriter();
+  let writeFailed = false;
+  let writeErr: unknown;
   // Write concurrently while reading to avoid TransformStream backpressure deadlocks on large inputs.
   const writeTask = (async () => {
-    await writer.write(input as unknown as BufferSource);
-    await writer.close();
-  })().catch((err: unknown) => err);
+    try {
+      await writer.write(input as unknown as BufferSource);
+      await writer.close();
+    } catch (err: unknown) {
+      writeFailed = true;
+      writeErr = err;
+    } finally {
+      writer.releaseLock();
+    }
+  })();
 
-  const output = await readStreamWithLimit(stream.readable, maxOutputBytes);
-  const writeErr = await writeTask;
-  if (writeErr instanceof Error) {
+  let output: Uint8Array;
+  try {
+    output = await readStreamWithLimit(stream.readable, maxOutputBytes);
+  } catch (readErr) {
+    await writeTask;
+    throw readErr;
+  }
+
+  await writeTask;
+  if (writeFailed) {
     throw writeErr;
   }
   return output;
@@ -134,6 +170,11 @@ export async function encodeTransportPayload<T extends object>(
   options?: { forcePlainBase64?: boolean },
 ): Promise<EncodedPayloadEnvelope> {
   const utf8 = new TextEncoder().encode(JSON.stringify(payload));
+  if (utf8.byteLength > MAX_DECODED_PAYLOAD_BYTES) {
+    throw new PayloadTooLargeError(
+      `Note payload exceeds ${Math.round(MAX_DECODED_PAYLOAD_BYTES / (1024 * 1024))} MB limit`,
+    );
+  }
 
   if (!options?.forcePlainBase64 && typeof CompressionStream !== 'undefined') {
     try {
@@ -146,7 +187,10 @@ export async function encodeTransportPayload<T extends object>(
         encoding: 'gzip+base64',
         encoded_payload: bytesToBase64(compressed),
       };
-    } catch {
+    } catch (err) {
+      if (err instanceof PayloadTooLargeError) {
+        throw err;
+      }
       // Fall back to plain base64 if CompressionStream fails in a constrained runtime
     }
   }
@@ -174,6 +218,15 @@ export async function decodeTransportPayload<T extends object>(
 
   if (rawBody.encoded_payload.length > MAX_ENCODED_BASE64_LENGTH) {
     throw new PayloadTooLargeError('Encoded note payload exceeds maximum allowed size');
+  }
+
+  if (rawBody.encoding === 'base64') {
+    const estimatedBytes = estimateBase64DecodedBytes(rawBody.encoded_payload);
+    if (estimatedBytes > maxDecodedBytes) {
+      throw new PayloadTooLargeError(
+        `Note payload exceeds ${Math.round(maxDecodedBytes / (1024 * 1024))} MB limit`,
+      );
+    }
   }
 
   const rawBytes = base64ToBytes(rawBody.encoded_payload);

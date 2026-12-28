@@ -31,9 +31,13 @@ import { sanitizeFts5Query } from './utils/ftsSanitizer';
 import {
   buildKnowledgeGraph,
   clearNoteLinksForNote,
+  DEFAULT_D1_BATCH_CHUNK_SIZE,
+  executeChunkedBatch,
   findOrCreateDailyNote,
+  getFolderPathById,
   getNoteLinksReport,
   propagateNoteRenameLinks,
+  reindexAllNoteLinks,
   scaffoldParaFolders,
   syncNoteLinksForNote,
 } from './utils/noteLinks';
@@ -79,7 +83,8 @@ interface RawNoteMetaRow {
 }
 
 const BASE64_IMAGE_REGEX =
-  /data:image\/(?:png|jpe?g|webp|gif|bmp|avif|svg\+xml);base64,[A-Za-z0-9+/=]{100,}/i;
+  /data:image\/[a-z0-9.+-]+(?:;[^;,]+)*;base64,[A-Za-z0-9+/=]{100,}/i;
+const NOTE_ID_REGEX = /^[a-zA-Z0-9_-]+$/;
 const MAX_ATTACHMENT_SIZE_BYTES = 25 * 1024 * 1024; // 25 MB limit per attachment
 const INLINE_SAFE_IMAGE_TYPES = new Set([
   'image/webp',
@@ -209,7 +214,7 @@ export function createApp() {
     if (err instanceof InvalidEncodedPayloadError) {
       return c.json({ error: 'bad_request', message }, 400);
     }
-    if (err instanceof SyntaxError || /JSON/i.test(message)) {
+    if (err instanceof SyntaxError) {
       return c.json({ error: 'bad_request', message: 'Invalid JSON request body' }, 400);
     }
     if (/SQLITE_TOOBIG|too big|string or blob too big/i.test(message)) {
@@ -339,16 +344,27 @@ export function createApp() {
   // 3. Folder CRUD (Atomic sync_counter increment via D1 batch)
   app.post('/api/folders', async (c) => {
     const body = await c.req.json<{
-      id?: string;
-      name?: string;
-      parent_id?: string | null;
-      sort_order?: number;
+      id?: unknown;
+      name?: unknown;
+      parent_id?: unknown;
+      sort_order?: unknown;
     }>();
 
-    const id = body.id?.trim() || crypto.randomUUID();
-    const name = (body.name ?? 'New Folder').trim().slice(0, 120) || 'New Folder';
-    const parentId = await resolveValidFolderId(c.env.DB, body.parent_id);
-    const sortOrder = typeof body.sort_order === 'number' ? body.sort_order : 0;
+    if (body.id !== undefined && typeof body.id !== 'string') {
+      return c.json({ error: 'bad_request', message: 'id must be a string' }, 400);
+    }
+    if (body.name !== undefined && typeof body.name !== 'string') {
+      return c.json({ error: 'bad_request', message: 'name must be a string' }, 400);
+    }
+    if (body.parent_id !== undefined && body.parent_id !== null && typeof body.parent_id !== 'string') {
+      return c.json({ error: 'bad_request', message: 'parent_id must be a string or null' }, 400);
+    }
+
+    const id = (body.id as string | undefined)?.trim() || crypto.randomUUID();
+    const name = ((body.name as string | undefined) ?? 'New Folder').trim().slice(0, 120) || 'New Folder';
+    const parentId = await resolveValidFolderId(c.env.DB, body.parent_id as string | null | undefined);
+    const sortOrder =
+      typeof body.sort_order === 'number' && Number.isFinite(body.sort_order) ? body.sort_order : 0;
     const now = Date.now();
 
     const existing = await c.env.DB.prepare('SELECT * FROM folders WHERE id = ?')
@@ -374,11 +390,18 @@ export function createApp() {
   app.put('/api/folders/:id', async (c) => {
     const id = c.req.param('id');
     const body = await c.req.json<{
-      name?: string;
-      parent_id?: string | null;
-      sort_order?: number;
-      restore?: boolean;
+      name?: unknown;
+      parent_id?: unknown;
+      sort_order?: unknown;
+      restore?: unknown;
     }>();
+
+    if (body.name !== undefined && typeof body.name !== 'string') {
+      return c.json({ error: 'bad_request', message: 'name must be a string' }, 400);
+    }
+    if (body.parent_id !== undefined && body.parent_id !== null && typeof body.parent_id !== 'string') {
+      return c.json({ error: 'bad_request', message: 'parent_id must be a string or null' }, 400);
+    }
 
     const existing = await c.env.DB.prepare('SELECT * FROM folders WHERE id = ?')
       .bind(id)
@@ -387,10 +410,13 @@ export function createApp() {
       return c.json({ error: 'not_found', message: 'Folder not found' }, 404);
     }
 
-    const name = body.name !== undefined ? body.name.trim().slice(0, 120) || existing.name : existing.name;
+    const name =
+      body.name !== undefined
+        ? (body.name as string).trim().slice(0, 120) || existing.name
+        : existing.name;
     let safeParentId = existing.parent_id;
     if (body.parent_id !== undefined) {
-      const candidate = await resolveValidFolderId(c.env.DB, body.parent_id);
+      const candidate = await resolveValidFolderId(c.env.DB, body.parent_id as string | null);
       if (candidate && (await isDescendantFolder(c.env.DB, id, candidate))) {
         return c.json(
           {
@@ -401,8 +427,17 @@ export function createApp() {
         );
       }
       safeParentId = candidate;
+    } else if (body.restore) {
+      // Re-validate parent_id on restore in case the parent folder was deleted
+      safeParentId = await resolveValidFolderId(c.env.DB, existing.parent_id);
+      if (safeParentId && (await isDescendantFolder(c.env.DB, id, safeParentId))) {
+        safeParentId = null;
+      }
     }
-    const sortOrder = body.sort_order !== undefined ? body.sort_order : existing.sort_order;
+    const sortOrder =
+      typeof body.sort_order === 'number' && Number.isFinite(body.sort_order)
+        ? body.sort_order
+        : existing.sort_order;
     const deletedAt = body.restore ? null : existing.deleted_at;
     const now = Date.now();
 
@@ -433,11 +468,6 @@ export function createApp() {
       return c.json({ error: 'not_found', message: 'Folder not found' }, 404);
     }
 
-    if (hard) {
-      await c.env.DB.prepare('DELETE FROM folders WHERE id = ?').bind(id).run();
-      return c.json({ deleted: true, hard: true, id });
-    }
-
     const now = Date.now();
     const [childFoldersRes, folderNotesRes] = await c.env.DB.batch([
       c.env.DB.prepare('SELECT id FROM folders WHERE parent_id = ? AND deleted_at IS NULL').bind(id),
@@ -450,17 +480,9 @@ export function createApp() {
       (r) => r.id,
     );
 
-    const statements: D1PreparedStatement[] = [
-      c.env.DB.prepare('UPDATE sync_counter SET current_seq = current_seq + 1 WHERE id = 1'),
-      c.env.DB.prepare(
-        `UPDATE folders
-         SET deleted_at = ?, updated_at = ?, sync_seq = (SELECT current_seq FROM sync_counter WHERE id = 1)
-         WHERE id = ?`,
-      ).bind(now, now, id),
-    ];
-
+    const reparentStatements: D1PreparedStatement[] = [];
     for (const childId of childFolderIds) {
-      statements.push(
+      reparentStatements.push(
         c.env.DB.prepare('UPDATE sync_counter SET current_seq = current_seq + 1 WHERE id = 1'),
         c.env.DB.prepare(
           `UPDATE folders
@@ -469,9 +491,8 @@ export function createApp() {
         ).bind(existing.parent_id, now, childId),
       );
     }
-
     for (const noteId of affectedNoteIds) {
-      statements.push(
+      reparentStatements.push(
         c.env.DB.prepare('UPDATE sync_counter SET current_seq = current_seq + 1 WHERE id = 1'),
         c.env.DB.prepare(
           `UPDATE notes
@@ -481,11 +502,29 @@ export function createApp() {
       );
     }
 
-    statements.push(c.env.DB.prepare('SELECT * FROM folders WHERE id = ?').bind(id));
+    if (hard) {
+      if (reparentStatements.length > 0) {
+        await executeChunkedBatch(c.env.DB, reparentStatements, DEFAULT_D1_BATCH_CHUNK_SIZE);
+      }
+      await c.env.DB.prepare('DELETE FROM folders WHERE id = ?').bind(id).run();
+      return c.json({ deleted: true, hard: true, id });
+    }
 
-    const batchResults = await c.env.DB.batch(statements);
-    const updated = batchResults[batchResults.length - 1].results?.[0] as unknown as RawFolderRow;
-    return c.json(mapFolderRow(updated));
+    const statements: D1PreparedStatement[] = [
+      c.env.DB.prepare('UPDATE sync_counter SET current_seq = current_seq + 1 WHERE id = 1'),
+      c.env.DB.prepare(
+        `UPDATE folders
+         SET deleted_at = ?, updated_at = ?, sync_seq = (SELECT current_seq FROM sync_counter WHERE id = 1)
+         WHERE id = ?`,
+      ).bind(now, now, id),
+      ...reparentStatements,
+    ];
+
+    await executeChunkedBatch(c.env.DB, statements, DEFAULT_D1_BATCH_CHUNK_SIZE);
+    const updated = await c.env.DB.prepare('SELECT * FROM folders WHERE id = ?')
+      .bind(id)
+      .first<RawFolderRow>();
+    return c.json(updated ? mapFolderRow(updated) : { ...mapFolderRow(existing), deleted_at: now });
   });
 
   // 4. GET /api/notes/:id — Full note + attachments
@@ -514,18 +553,28 @@ export function createApp() {
   app.post('/api/notes', async (c) => {
     const rawBody = await c.req.json<unknown>();
     const body = await decodeTransportPayload<{
-      id?: string;
-      folder_id?: string | null;
-      title?: string;
-      content_json?: string;
-      content_md?: string;
-      tags?: string[];
-      is_pinned?: boolean;
+      id?: unknown;
+      folder_id?: unknown;
+      title?: unknown;
+      content_json?: unknown;
+      content_md?: unknown;
+      tags?: unknown;
+      is_pinned?: unknown;
     }>(rawBody);
 
-    const id = body.id?.trim() || crypto.randomUUID();
-    const folderId = await resolveValidFolderId(c.env.DB, body.folder_id);
-    const title = (body.title ?? 'Untitled').trim().slice(0, 300) || 'Untitled';
+    if (body.id !== undefined && typeof body.id !== 'string') {
+      return c.json({ error: 'bad_request', message: 'id must be a string' }, 400);
+    }
+    if (body.folder_id !== undefined && body.folder_id !== null && typeof body.folder_id !== 'string') {
+      return c.json({ error: 'bad_request', message: 'folder_id must be a string or null' }, 400);
+    }
+    if (body.title !== undefined && typeof body.title !== 'string') {
+      return c.json({ error: 'bad_request', message: 'title must be a string' }, 400);
+    }
+
+    const id = (body.id as string | undefined)?.trim() || crypto.randomUUID();
+    const folderId = await resolveValidFolderId(c.env.DB, body.folder_id as string | null | undefined);
+    const title = ((body.title as string | undefined) ?? 'Untitled').trim().slice(0, 300) || 'Untitled';
     const contentJson = typeof body.content_json === 'string' ? body.content_json : '{}';
     const contentMd = typeof body.content_md === 'string' ? body.content_md : '';
 
@@ -571,7 +620,7 @@ export function createApp() {
     ]);
 
     const created = insertedRes.results?.[0] as unknown as RawNoteRow;
-    if (created) {
+    if (created && created.deleted_at === null) {
       await syncNoteLinksForNote(
         c.env.DB,
         created.id,
@@ -583,21 +632,34 @@ export function createApp() {
     return c.json(mapNoteRow(created), 201);
   });
 
-  // 6. PUT /api/notes/:id & POST /api/notes/:id/update — Update note with Optimistic Concurrency (409 Conflict) & Micro-Versioning
+  // 6. PUT /api/notes/:id & POST /api/notes/:id/update — Update note with Atomic Optimistic Concurrency (409 Conflict) & Micro-Versioning
   const handleUpdateNote = async (c: Context<{ Bindings: Env; Variables: AuthVariables }>) => {
     const id = c.req.param('id');
     const rawBody = await c.req.json<unknown>();
     const body = await decodeTransportPayload<{
-      folder_id?: string | null;
-      title?: string;
-      content_json?: string;
-      content_md?: string;
-      tags?: string[];
-      is_pinned?: boolean;
-      version?: number;
-      force?: boolean;
-      restore?: boolean;
+      folder_id?: unknown;
+      title?: unknown;
+      content_json?: unknown;
+      content_md?: unknown;
+      tags?: unknown;
+      is_pinned?: unknown;
+      version?: unknown;
+      force?: unknown;
+      restore?: unknown;
     }>(rawBody);
+
+    if (body.folder_id !== undefined && body.folder_id !== null && typeof body.folder_id !== 'string') {
+      return c.json({ error: 'bad_request', message: 'folder_id must be a string or null' }, 400);
+    }
+    if (body.title !== undefined && typeof body.title !== 'string') {
+      return c.json({ error: 'bad_request', message: 'title must be a string' }, 400);
+    }
+    if (body.content_json !== undefined && typeof body.content_json !== 'string') {
+      return c.json({ error: 'bad_request', message: 'content_json must be a string' }, 400);
+    }
+    if (body.content_md !== undefined && typeof body.content_md !== 'string') {
+      return c.json({ error: 'bad_request', message: 'content_md must be a string' }, 400);
+    }
 
     const existing = await c.env.DB.prepare('SELECT * FROM notes WHERE id = ?')
       .bind(id)
@@ -606,8 +668,8 @@ export function createApp() {
       return c.json({ error: 'not_found', message: 'Note not found' }, 404);
     }
 
-    // Optimistic concurrency check on `version`
-    if (!body.force && typeof body.version === 'number' && body.version !== existing.version) {
+    const enforceVersion = !body.force && typeof body.version === 'number';
+    if (enforceVersion && body.version !== existing.version) {
       return c.json(
         {
           error: 'conflict',
@@ -618,15 +680,21 @@ export function createApp() {
       );
     }
 
-    const nextFolderId =
-      body.folder_id !== undefined
-        ? await resolveValidFolderId(c.env.DB, body.folder_id)
-        : existing.folder_id;
+    let nextFolderId = existing.folder_id;
+    if (body.folder_id !== undefined) {
+      nextFolderId = await resolveValidFolderId(c.env.DB, body.folder_id as string | null);
+    } else if (body.restore) {
+      // Re-validate folder_id on restore in case the folder was deleted
+      nextFolderId = await resolveValidFolderId(c.env.DB, existing.folder_id);
+    }
     const nextTitle =
-      body.title !== undefined ? body.title.trim().slice(0, 300) || 'Untitled' : existing.title;
+      body.title !== undefined
+        ? (body.title as string).trim().slice(0, 300) || 'Untitled'
+        : existing.title;
     const nextContentJson =
-      body.content_json !== undefined ? body.content_json : existing.content_json;
-    const nextContentMd = body.content_md !== undefined ? body.content_md : existing.content_md;
+      body.content_json !== undefined ? (body.content_json as string) : existing.content_json;
+    const nextContentMd =
+      body.content_md !== undefined ? (body.content_md as string) : existing.content_md;
     const nextTagsJson =
       body.tags !== undefined ? JSON.stringify(normalizeTagsInput(body.tags)) : existing.tags;
     const nextIsPinned =
@@ -646,45 +714,77 @@ export function createApp() {
     const now = Date.now();
     const nextVersion = existing.version + 1;
 
+    // Atomic conditional UPDATE + guarded sync_counter increment (never bumps seq on conflict)
+    const updateSql = enforceVersion
+      ? `UPDATE notes
+         SET folder_id = ?, title = ?, content_json = ?, content_md = ?, tags = ?,
+             is_pinned = ?, version = ?, deleted_at = ?,
+             sync_seq = (SELECT current_seq + 1 FROM sync_counter WHERE id = 1),
+             updated_at = ?
+         WHERE id = ? AND version = ?`
+      : `UPDATE notes
+         SET folder_id = ?, title = ?, content_json = ?, content_md = ?, tags = ?,
+             is_pinned = ?, version = ?, deleted_at = ?,
+             sync_seq = (SELECT current_seq + 1 FROM sync_counter WHERE id = 1),
+             updated_at = ?
+         WHERE id = ?`;
+
+    const updateBind: unknown[] = [
+      nextFolderId,
+      nextTitle,
+      nextContentJson,
+      nextContentMd,
+      nextTagsJson,
+      nextIsPinned,
+      nextVersion,
+      nextDeletedAt,
+      now,
+      id,
+    ];
+    if (enforceVersion) {
+      updateBind.push(body.version);
+    }
+
+    const [updateRes, , fetchRes] = await c.env.DB.batch([
+      c.env.DB.prepare(updateSql).bind(...updateBind),
+      c.env.DB.prepare(
+        'UPDATE sync_counter SET current_seq = current_seq + 1 WHERE id = 1 AND changes() = 1',
+      ),
+      c.env.DB.prepare('SELECT * FROM notes WHERE id = ?').bind(id),
+    ]);
+
+    const changedRows = updateRes.meta?.changes ?? 0;
+    const latestRow = fetchRes.results?.[0] as unknown as RawNoteRow | undefined;
+
+    if (changedRows !== 1) {
+      if (!latestRow) {
+        return c.json({ error: 'not_found', message: 'Note not found' }, 404);
+      }
+      return c.json(
+        {
+          error: 'conflict',
+          message: `Version mismatch: expected ${body.version}, server is at ${latestRow.version}`,
+          server_note: mapNoteRow(latestRow),
+        },
+        409,
+      );
+    }
+
     // Check micro-versioning rule (> 15 min since last snapshot or > 20% char delta)
     const lastRevision = await c.env.DB.prepare(
       `SELECT title, content_md, created_at
        FROM note_revisions
        WHERE note_id = ?
-       ORDER BY created_at DESC
+       ORDER BY created_at DESC, version DESC, id DESC
        LIMIT 1`,
     )
       .bind(id)
       .first<{ title: string; content_md: string; created_at: number }>();
 
     const createSnapshot = shouldCreateRevision(lastRevision, nextContentMd, nextTitle, now);
-
-    const statements: D1PreparedStatement[] = [
-      c.env.DB.prepare('UPDATE sync_counter SET current_seq = current_seq + 1 WHERE id = 1'),
-      c.env.DB.prepare(
-        `UPDATE notes
-         SET folder_id = ?, title = ?, content_json = ?, content_md = ?, tags = ?,
-             is_pinned = ?, version = ?, deleted_at = ?,
-             sync_seq = (SELECT current_seq FROM sync_counter WHERE id = 1),
-             updated_at = ?
-         WHERE id = ?`,
-      ).bind(
-        nextFolderId,
-        nextTitle,
-        nextContentJson,
-        nextContentMd,
-        nextTagsJson,
-        nextIsPinned,
-        nextVersion,
-        nextDeletedAt,
-        now,
-        id,
-      ),
-    ];
-
     if (createSnapshot) {
       const revId = crypto.randomUUID();
-      statements.push(
+      await c.env.DB.batch([
         c.env.DB.prepare(
           `INSERT INTO note_revisions (id, note_id, title, content_json, content_md, version, created_at)
            VALUES (?, ?, ?, ?, ?, ?, ?)`,
@@ -693,17 +793,18 @@ export function createApp() {
           `DELETE FROM note_revisions
            WHERE note_id = ?
              AND id NOT IN (
-               SELECT id FROM note_revisions WHERE note_id = ? ORDER BY created_at DESC LIMIT ?
+               SELECT id FROM note_revisions
+               WHERE note_id = ?
+               ORDER BY created_at DESC, version DESC, id DESC
+               LIMIT ?
              )`,
         ).bind(id, id, MAX_REVISIONS_PER_NOTE),
-      );
+      ]);
     }
 
-    statements.push(c.env.DB.prepare('SELECT * FROM notes WHERE id = ?').bind(id));
-
-    const results = await c.env.DB.batch(statements);
-    const updatedRow = results[results.length - 1].results?.[0] as unknown as RawNoteRow;
-    if (updatedRow) {
+    const updatedRow = latestRow ?? existing;
+    let propagatedCount = 0;
+    if (updatedRow.deleted_at === null) {
       await syncNoteLinksForNote(
         c.env.DB,
         updatedRow.id,
@@ -712,10 +813,23 @@ export function createApp() {
         updatedRow.folder_id,
       );
       if (existing.title.trim().toLowerCase() !== updatedRow.title.trim().toLowerCase()) {
-        await propagateNoteRenameLinks(c.env.DB, updatedRow.id, existing.title, updatedRow.title);
+        const oldFolderPath = await getFolderPathById(c.env.DB, existing.folder_id);
+        propagatedCount = await propagateNoteRenameLinks(
+          c.env.DB,
+          updatedRow.id,
+          existing.title,
+          updatedRow.title,
+          oldFolderPath,
+        );
       }
+    } else {
+      await clearNoteLinksForNote(c.env.DB, updatedRow.id);
     }
-    return c.json(mapNoteRow(updatedRow));
+
+    return c.json({
+      ...mapNoteRow(updatedRow),
+      propagated_count: propagatedCount,
+    });
   };
 
   app.put('/api/notes/:id', handleUpdateNote);
@@ -770,7 +884,7 @@ export function createApp() {
       `SELECT id, note_id, title, content_json, content_md, version, created_at
        FROM note_revisions
        WHERE note_id = ?
-       ORDER BY created_at DESC
+       ORDER BY created_at DESC, version DESC, id DESC
        LIMIT ?`,
     )
       .bind(id, MAX_REVISIONS_PER_NOTE)
@@ -801,12 +915,20 @@ export function createApp() {
     return c.json(graph);
   });
 
+  // 8c2. POST /api/graph/reindex — Backfill note_links for all active notes in chunks
+  app.post('/api/graph/reindex', async (c) => {
+    const summary = await reindexAllNoteLinks(c.env.DB);
+    return c.json(summary);
+  });
+
   // 8d. POST /api/daily-note — Open or create today's WIB Daily Note (idempotent)
   app.post('/api/daily-note', async (c) => {
     let dateStr: string | undefined;
     try {
-      const body = (await c.req.json<{ date?: string }>()) ?? {};
-      dateStr = body.date;
+      const body = (await c.req.json<{ date?: unknown }>()) ?? {};
+      if (typeof body.date === 'string') {
+        dateStr = body.date;
+      }
     } catch {
       // Optional empty body defaults to today in WIB
     }
@@ -819,6 +941,7 @@ export function createApp() {
       created: result.created,
       date: result.date,
       folder_id: result.folderId,
+      folder: result.folder,
     });
   });
 
@@ -848,7 +971,7 @@ export function createApp() {
        INNER JOIN notes ON notes.id = notes_fts.note_id
        WHERE notes_fts MATCH ?
          AND notes.deleted_at IS NULL
-       ORDER BY bm25(notes_fts, 10.0, 2.0, 5.0)
+       ORDER BY bm25(notes_fts, 0.0, 10.0, 2.0, 5.0)
        LIMIT 25`,
     )
       .bind(ftsQuery)
@@ -879,8 +1002,8 @@ export function createApp() {
     const file = formData.get('file');
     const noteId = String(formData.get('note_id') ?? '').trim();
 
-    if (!noteId) {
-      return c.json({ error: 'bad_request', message: 'note_id is required' }, 400);
+    if (!noteId || !NOTE_ID_REGEX.test(noteId)) {
+      return c.json({ error: 'bad_request', message: 'Valid note_id is required' }, 400);
     }
 
     if (!(file instanceof File)) {
@@ -897,14 +1020,20 @@ export function createApp() {
       );
     }
 
+    const noteExists = await c.env.DB.prepare('SELECT id FROM notes WHERE id = ?')
+      .bind(noteId)
+      .first<{ id: string }>();
+    if (!noteExists) {
+      return c.json({ error: 'not_found', message: 'Note not found' }, 404);
+    }
+
     const attachmentId = crypto.randomUUID();
     const safeName = sanitizeFileName(file.name || 'attachment.webp');
     const r2Key = `${noteId}/${attachmentId}-${safeName}`;
     const mimeType = file.type || 'application/octet-stream';
     const now = Date.now();
 
-    const arrayBuffer = await file.arrayBuffer();
-    await c.env.R2_BUCKET.put(r2Key, arrayBuffer, {
+    await c.env.R2_BUCKET.put(r2Key, file.stream(), {
       httpMetadata: {
         contentType: mimeType,
       },
@@ -915,12 +1044,22 @@ export function createApp() {
       },
     });
 
-    await c.env.DB.prepare(
-      `INSERT INTO attachments (id, note_id, file_name, mime_type, size_bytes, r2_key, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`,
-    )
-      .bind(attachmentId, noteId, safeName, mimeType, file.size, r2Key, now)
-      .run();
+    try {
+      await c.env.DB.prepare(
+        `INSERT INTO attachments (id, note_id, file_name, mime_type, size_bytes, r2_key, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+        .bind(attachmentId, noteId, safeName, mimeType, file.size, r2Key, now)
+        .run();
+    } catch (err) {
+      // Roll back orphaned R2 object if metadata insert fails
+      try {
+        await c.env.R2_BUCKET.delete(r2Key);
+      } catch (cleanupErr) {
+        console.error('[MyNotes API] Failed to clean up orphaned R2 object:', r2Key, cleanupErr);
+      }
+      throw err;
+    }
 
     const record: AttachmentRecord = {
       id: attachmentId,
@@ -1044,10 +1183,18 @@ export function createApp() {
     });
   });
 
-  // Fallback for non-API requests: serve Static Assets (SPA)
+  // Explicit JSON 404 for unmatched /api/* routes so clients never receive SPA HTML
+  app.all('/api/*', (c) => c.json({ error: 'not_found', message: 'API route not found' }, 404));
+
+  // Fallback for non-API requests: serve Static Assets (SPA) with mutable headers
   app.all('*', async (c) => {
     if (c.env.ASSETS) {
-      return c.env.ASSETS.fetch(c.req.raw);
+      const assetRes = await c.env.ASSETS.fetch(c.req.raw);
+      return new Response(assetRes.body, {
+        status: assetRes.status,
+        statusText: assetRes.statusText,
+        headers: new Headers(assetRes.headers),
+      });
     }
     return c.text('Not Found', 404);
   });
@@ -1061,9 +1208,13 @@ export default {
   fetch: app.fetch,
   async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext) {
     ctx.waitUntil(
-      runWeeklyGarbageCollection(env, controller.scheduledTime || Date.now()).then((summary) => {
-        console.log('[MyNotes Cron GC] Completed:', JSON.stringify(summary));
-      }),
+      runWeeklyGarbageCollection(env, controller.scheduledTime || Date.now())
+        .then((summary) => {
+          console.log('[MyNotes Cron GC] Completed:', JSON.stringify(summary));
+        })
+        .catch((err) => {
+          console.error('[MyNotes Cron GC] Failed:', err);
+        }),
     );
   },
 };

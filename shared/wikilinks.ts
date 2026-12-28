@@ -88,7 +88,7 @@ export function normalizeWikiKey(raw: string): string {
 }
 
 export function fuzzyWikiKey(raw: string): string {
-  return normalizeWikiKey(raw).replace(/[^a-z0-9/]+/g, '');
+  return normalizeWikiKey(raw).replace(/[^\p{L}\p{N}/]+/gu, '');
 }
 
 export function classifyParaCategory(folderPath: string, title = ''): ParaCategory {
@@ -121,6 +121,53 @@ interface FenceState {
 }
 
 /**
+ * Matches a CommonMark §4.5 opening code fence (0–3 leading spaces, >=3 backticks or tildes).
+ * Backtick opening fences cannot contain backticks in their info string.
+ */
+function matchOpeningFence(line: string): FenceState | null {
+  const fenceMatch = line.match(/^ {0,3}(`{3,}|~{3,})/);
+  if (!fenceMatch) return null;
+  const char = fenceMatch[1][0] as '`' | '~';
+  const info = line.slice(fenceMatch[0].length);
+  if (char === '`' && info.includes('`')) {
+    return null;
+  }
+  return {
+    char,
+    length: fenceMatch[1].length,
+  };
+}
+
+/**
+ * Matches a CommonMark §4.5 closing code fence (same char, >= opening length, trailing whitespace only).
+ */
+function isClosingFence(line: string, fence: FenceState): boolean {
+  const fenceMatch = line.match(/^ {0,3}(`{3,}|~{3,})/);
+  if (!fenceMatch) return false;
+  if (fenceMatch[1][0] !== fence.char || fenceMatch[1].length < fence.length) {
+    return false;
+  }
+  return line.slice(fenceMatch[0].length).trim() === '';
+}
+
+function findClosingBacktickRun(line: string, fromIndex: number, length: number): number {
+  let pos = fromIndex;
+  while (pos < line.length) {
+    const start = line.indexOf('`', pos);
+    if (start === -1) return -1;
+    let end = start;
+    while (end < line.length && line[end] === '`') {
+      end++;
+    }
+    if (end - start === length) {
+      return start;
+    }
+    pos = end;
+  }
+  return -1;
+}
+
+/**
  * Splits a Markdown string into segments outside vs inside fenced code blocks and inline code spans,
  * allowing wikilink parsing and replacement without EVER touching source code (e.g. `arr[[0]]`).
  */
@@ -134,26 +181,18 @@ function transformOutsideCode(
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
-    const fenceMatch = line.match(/^\s{0,3}(`{3,}|~{3,})/);
 
     if (fence) {
       out.push(line);
-      if (
-        fenceMatch &&
-        fenceMatch[1][0] === fence.char &&
-        fenceMatch[1].length >= fence.length &&
-        line.trim().replace(new RegExp(`^${fence.char}+`), '').trim() === ''
-      ) {
+      if (isClosingFence(line, fence)) {
         fence = null;
       }
       continue;
     }
 
-    if (fenceMatch) {
-      fence = {
-        char: fenceMatch[1][0] as '`' | '~',
-        length: fenceMatch[1].length,
-      };
+    const open = matchOpeningFence(line);
+    if (open) {
+      fence = open;
       out.push(line);
       continue;
     }
@@ -170,35 +209,44 @@ function processInlineCodeSegments(line: string, transform: (plain: string) => s
   }
 
   let result = '';
+  let plainBuffer = '';
   let cursor = 0;
 
   while (cursor < line.length) {
     const tickStart = line.indexOf('`', cursor);
     if (tickStart === -1) {
-      result += transform(line.slice(cursor));
+      plainBuffer += line.slice(cursor);
       break;
     }
+
+    plainBuffer += line.slice(cursor, tickStart);
 
     // Count backtick delimiter length
     let tickEnd = tickStart;
     while (tickEnd < line.length && line[tickEnd] === '`') {
       tickEnd++;
     }
-    const delim = line.slice(tickStart, tickEnd);
-    const closeIdx = line.indexOf(delim, tickEnd);
+    const delimLen = tickEnd - tickStart;
+    const closeIdx = findClosingBacktickRun(line, tickEnd, delimLen);
 
     if (closeIdx === -1) {
-      // Unclosed backticks — treat the remainder as plain text
-      result += transform(line.slice(cursor));
-      break;
+      // Unclosed backtick run — emit delimiter as literal plain text and keep scanning
+      plainBuffer += line.slice(tickStart, tickEnd);
+      cursor = tickEnd;
+      continue;
     }
 
-    if (tickStart > cursor) {
-      result += transform(line.slice(cursor, tickStart));
+    if (plainBuffer) {
+      result += transform(plainBuffer);
+      plainBuffer = '';
     }
     // Preserve inline code verbatim
-    result += line.slice(tickStart, closeIdx + delim.length);
-    cursor = closeIdx + delim.length;
+    result += line.slice(tickStart, closeIdx + delimLen);
+    cursor = closeIdx + delimLen;
+  }
+
+  if (plainBuffer) {
+    result += transform(plainBuffer);
   }
 
   return result;
@@ -314,14 +362,24 @@ export function resolveWikiLinkTarget<T extends NoteResolutionCandidate>(
   return null;
 }
 
+function doesFolderPrefixMatch(prefix: string, oldFolderPath: string): boolean {
+  const normPrefix = normalizeWikiKey(prefix).replace(/^\/+|\/+$/g, '');
+  const normOldFolder = normalizeWikiKey(oldFolderPath).replace(/^\/+|\/+$/g, '');
+  if (!normPrefix || !normOldFolder) return false;
+  return normPrefix === normOldFolder || normOldFolder.endsWith(`/${normPrefix}`);
+}
+
 /**
  * Replaces `[[oldTitle]]` / `[[oldTitle|alias]]` with `[[newTitle]]` / `[[newTitle|alias]]`
  * in Markdown, strictly outside fenced code blocks and inline code.
+ * When `oldFolderPath` is provided, folder-qualified links (`[[Folder/Title]]`) are only rewritten
+ * if their folder prefix matches `oldFolderPath`.
  */
 export function replaceWikilinksOnRename(
   markdown: string,
   oldTitle: string,
   newTitle: string,
+  oldFolderPath?: string,
 ): { updated: string; changed: boolean } {
   const oldNorm = normalizeWikiKey(oldTitle);
   const trimmedNew = newTitle.trim();
@@ -344,11 +402,15 @@ export function replaceWikilinksOnRename(
       // Handle folder-qualified path links like [[Projects/Old Title]]
       if (targetNorm.endsWith(`/${oldNorm}`)) {
         const slashIdx = targetTrim.lastIndexOf('/');
-        const prefix = targetTrim.slice(0, slashIdx + 1);
+        const prefix = targetTrim.slice(0, slashIdx);
+        if (oldFolderPath !== undefined && !doesFolderPrefixMatch(prefix, oldFolderPath)) {
+          return full;
+        }
+        const prefixWithSlash = targetTrim.slice(0, slashIdx + 1);
         changed = true;
         return rawAlias
-          ? `[[${prefix}${trimmedNew}|${rawAlias.trim()}]]`
-          : `[[${prefix}${trimmedNew}]]`;
+          ? `[[${prefixWithSlash}${trimmedNew}|${rawAlias.trim()}]]`
+          : `[[${prefixWithSlash}${trimmedNew}]]`;
       }
 
       return full;
@@ -361,16 +423,27 @@ export function replaceWikilinksOnRename(
 /**
  * Updates TipTap JSON `wikiLink` nodes (and raw text wikilinks outside code blocks/marks)
  * when a referenced note is renamed.
+ * - Skips case-only renames consistently with `replaceWikilinksOnRename`.
+ * - Never overwrites a `wikiLink` node explicitly pinned to a different `noteId`.
+ * - Preserves existing folder prefixes on folder-qualified links (including when matched by `targetNoteId`).
+ * - When `oldFolderPath` is provided, unpinned folder-qualified links are only rewritten if their prefix matches.
  */
 export function updateTiptapJsonWikiLinksOnRename(
   contentJson: string,
   oldTitle: string,
   newTitle: string,
   targetNoteId?: string,
+  oldFolderPath?: string,
 ): { updated: string; changed: boolean } {
   const oldNorm = normalizeWikiKey(oldTitle);
   const trimmedNew = newTitle.trim();
-  if (!contentJson || contentJson === '{}' || !oldNorm || !trimmedNew) {
+  if (
+    !contentJson ||
+    contentJson === '{}' ||
+    !oldNorm ||
+    !trimmedNew ||
+    oldNorm === normalizeWikiKey(trimmedNew)
+  ) {
     return { updated: contentJson, changed: false };
   }
 
@@ -389,21 +462,32 @@ export function updateTiptapJsonWikiLinksOnRename(
     if (node.type === 'wikiLink') {
       const attrs = (node.attrs ?? {}) as Record<string, unknown>;
       const target = typeof attrs.target === 'string' ? attrs.target : '';
-      const nodeId = typeof attrs.noteId === 'string' ? attrs.noteId : null;
-      const targetNorm = normalizeWikiKey(target);
-      if (
-        (targetNoteId && nodeId === targetNoteId) ||
-        targetNorm === oldNorm ||
-        targetNorm.endsWith(`/${oldNorm}`)
-      ) {
-        if (targetNorm.endsWith(`/${oldNorm}`)) {
-          const slashIdx = target.lastIndexOf('/');
-          attrs.target = `${target.slice(0, slashIdx + 1)}${trimmedNew}`;
-        } else {
-          attrs.target = trimmedNew;
+      const targetTrim = target.trim();
+      const nodeId = typeof attrs.noteId === 'string' && attrs.noteId.trim() ? attrs.noteId.trim() : null;
+      const targetNorm = normalizeWikiKey(targetTrim);
+
+      // Never overwrite a link explicitly pinned to a different note ID
+      if (targetNoteId && nodeId && nodeId !== targetNoteId) {
+        return;
+      }
+
+      const matchesById = Boolean(targetNoteId && nodeId === targetNoteId);
+      const matchesByExactTitle = !matchesById && targetNorm === oldNorm;
+      const matchesByFolderTitle =
+        !matchesById &&
+        targetNorm.endsWith(`/${oldNorm}`) &&
+        (oldFolderPath === undefined ||
+          doesFolderPrefixMatch(targetTrim.slice(0, targetTrim.lastIndexOf('/')), oldFolderPath));
+
+      if (matchesById || matchesByExactTitle || matchesByFolderTitle) {
+        const slashIdx = targetTrim.lastIndexOf('/');
+        const nextTarget =
+          slashIdx !== -1 ? `${targetTrim.slice(0, slashIdx + 1)}${trimmedNew}` : trimmedNew;
+        if (nextTarget !== target) {
+          attrs.target = nextTarget;
+          node.attrs = attrs;
+          changed = true;
         }
-        node.attrs = attrs;
-        changed = true;
       }
       return;
     }
@@ -411,7 +495,7 @@ export function updateTiptapJsonWikiLinksOnRename(
     if (node.type === 'text' && typeof node.text === 'string') {
       const marks = Array.isArray(node.marks) ? (node.marks as Array<{ type?: string }>) : [];
       if (!marks.some((m) => m.type === 'code')) {
-        const replaced = replaceWikilinksOnRename(node.text, oldTitle, trimmedNew);
+        const replaced = replaceWikilinksOnRename(node.text, oldTitle, trimmedNew, oldFolderPath);
         if (replaced.changed) {
           node.text = replaced.updated;
           changed = true;
@@ -447,20 +531,15 @@ export function extractMarkdownOutline(markdown: string): OutlineHeading[] {
   let idx = 0;
 
   for (const line of lines) {
-    const fenceMatch = line.match(/^\s{0,3}(`{3,}|~{3,})/);
     if (fence) {
-      if (
-        fenceMatch &&
-        fenceMatch[1][0] === fence.char &&
-        fenceMatch[1].length >= fence.length &&
-        line.trim().replace(new RegExp(`^${fence.char}+`), '').trim() === ''
-      ) {
+      if (isClosingFence(line, fence)) {
         fence = null;
       }
       continue;
     }
-    if (fenceMatch) {
-      fence = { char: fenceMatch[1][0] as '`' | '~', length: fenceMatch[1].length };
+    const open = matchOpeningFence(line);
+    if (open) {
+      fence = open;
       continue;
     }
 
@@ -490,19 +569,15 @@ export function buildNoteExcerpt(markdown: string, maxLen = 160): string {
   let fence: FenceState | null = null;
 
   for (const line of markdown.split('\n')) {
-    const fenceMatch = line.match(/^\s{0,3}(`{3,}|~{3,})/);
     if (fence) {
-      if (
-        fenceMatch &&
-        fenceMatch[1][0] === fence.char &&
-        fenceMatch[1].length >= fence.length
-      ) {
+      if (isClosingFence(line, fence)) {
         fence = null;
       }
       continue;
     }
-    if (fenceMatch) {
-      fence = { char: fenceMatch[1][0] as '`' | '~', length: fenceMatch[1].length };
+    const open = matchOpeningFence(line);
+    if (open) {
+      fence = open;
       continue;
     }
 
@@ -577,6 +652,7 @@ export function buildDailyNoteTemplate(dateStr: string): string {
 
 /**
  * Appends a timestamped bullet entry into a Daily Note section (idempotent & non-destructive).
+ * Ignores `## ` headings that appear inside fenced code blocks.
  */
 export function insertIntoDailyNoteSection(
   existingMd: string,
@@ -592,8 +668,21 @@ export function insertIntoDailyNoteSection(
 
   const lines = existingMd.split('\n');
   let matchedHeadingIdx = -1;
+  let fence: FenceState | null = null;
 
   for (let i = 0; i < lines.length; i++) {
+    if (fence) {
+      if (isClosingFence(lines[i], fence)) {
+        fence = null;
+      }
+      continue;
+    }
+    const open = matchOpeningFence(lines[i]);
+    if (open) {
+      fence = open;
+      continue;
+    }
+
     const headingMatch = lines[i].match(/^##\s+(.+)$/);
     if (!headingMatch) continue;
     const headingText = headingMatch[1].trim().toLowerCase();
@@ -618,9 +707,22 @@ export function insertIntoDailyNoteSection(
       : `## ${headingTitle}\n${formattedLine}`;
   }
 
-  // Find end of this section (before next `## ` heading)
+  // Find end of this section (before next `## ` heading outside fenced code blocks)
   let insertAt = lines.length;
+  fence = null;
   for (let i = matchedHeadingIdx + 1; i < lines.length; i++) {
+    if (fence) {
+      if (isClosingFence(lines[i], fence)) {
+        fence = null;
+      }
+      continue;
+    }
+    const open = matchOpeningFence(lines[i]);
+    if (open) {
+      fence = open;
+      continue;
+    }
+
     if (/^##\s+/.test(lines[i])) {
       insertAt = i;
       break;
@@ -651,35 +753,106 @@ export function insertIntoDailyNoteSection(
   return lines.join('\n');
 }
 
+function escapeHtmlAttr(val: string): string {
+  return val
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+export function formatWikiLinkHtmlSpan(target: string, alias?: string | null): string {
+  const cleanTarget = target.trim();
+  const cleanAlias = alias?.trim() || '';
+  const label = escapeHtmlAttr(cleanAlias || cleanTarget);
+  return `<span data-type="wiki-link" data-target="${escapeHtmlAttr(cleanTarget)}"${
+    cleanAlias ? ` data-alias="${escapeHtmlAttr(cleanAlias)}"` : ''
+  } class="wiki-link-chip">${label}</span>`;
+}
+
+export interface TokenizedWikilinks {
+  markdown: string;
+  restore: (html: string) => string;
+}
+
+/**
+ * Replaces `[[target]]` / `[[target|alias]]` outside code blocks/inline code with opaque
+ * alphanumeric tokens so `marked.parse()` cannot interpret `*`/`_`/`|` inside targets or aliases
+ * across chip boundaries.
+ */
+export function tokenizeWikilinksOutsideCode(markdown: string): TokenizedWikilinks {
+  if (!markdown || !markdown.includes('[[')) {
+    return { markdown, restore: (html) => html };
+  }
+
+  const tokens: Array<{ token: string; html: string }> = [];
+  let nonce = 'MYNOTESWL';
+  while (markdown.includes(nonce)) {
+    nonce += 'X';
+  }
+
+  const tokenized = transformOutsideCode(markdown, (segment) => {
+    WIKILINK_REGEX.lastIndex = 0;
+    return segment.replace(WIKILINK_REGEX, (full, rawTarget: string, rawAlias?: string) => {
+      const target = rawTarget.trim();
+      const alias = rawAlias?.trim() || '';
+      if (!target) return full;
+      const token = `${nonce}${tokens.length}END`;
+      tokens.push({ token, html: formatWikiLinkHtmlSpan(target, alias) });
+      return token;
+    });
+  });
+
+  if (tokens.length === 0) {
+    return { markdown, restore: (html) => html };
+  }
+
+  const restore = (html: string): string => {
+    let out = html;
+    for (const entry of tokens) {
+      out = out.replace(entry.token, () => entry.html);
+    }
+    return out;
+  };
+
+  return { markdown: tokenized, restore };
+}
+
 /**
  * Escapes raw `[[target]]` / `[[target|alias]]` occurrences in Markdown outside code blocks
- * into inline HTML `<span data-wiki-link ...>` tokens before marked/TipTap parsing.
+ * into inline HTML `<span data-type="wiki-link" ...>` elements.
  */
 export function convertWikilinksToHtmlSpans(markdown: string): string {
   if (!markdown || !markdown.includes('[[')) return markdown;
   return transformOutsideCode(markdown, (segment) => {
     WIKILINK_REGEX.lastIndex = 0;
-    return segment.replace(WIKILINK_REGEX, (_full, rawTarget: string, rawAlias?: string) => {
+    return segment.replace(WIKILINK_REGEX, (full, rawTarget: string, rawAlias?: string) => {
       const target = rawTarget.trim();
       const alias = rawAlias?.trim() || '';
-      if (!target) return _full;
-      const escAttr = (val: string) =>
-        val
-          .replace(/&/g, '&amp;')
-          .replace(/"/g, '&quot;')
-          .replace(/</g, '&lt;')
-          .replace(/>/g, '&gt;');
-      const label = escAttr(alias || target);
-      return `<span data-type="wiki-link" data-target="${escAttr(target)}"${
-        alias ? ` data-alias="${escAttr(alias)}"` : ''
-      } class="wiki-link-chip">${label}</span>`;
+      if (!target) return full;
+      return formatWikiLinkHtmlSpan(target, alias);
     });
   });
 }
 
+const SKIP_MENTION_SOURCE = [
+  /\[\[[^\[\]\r\n]+?\]\]/.source,
+  /!?\[[^\]\r\n]*\]\((?:[^()\s]|\([^()\s]*\))*\)/.source,
+  /!?\[[^\]\r\n]*\]\[[^\]\r\n]*\]/.source,
+  /<https?:\/\/[^>\s]+>/.source,
+  /(?:https?:\/\/|www\.)[^\s<>()]+/i.source,
+].join('|');
+
+const MASK_URL_TARGET_SOURCE = [
+  /\[\[[^\[\]\r\n]+?\]\]/.source,
+  /(!?\[[^\]\r\n]*\])\((?:[^()\s]|\([^()\s]*\))*\)/.source,
+  /<https?:\/\/[^>\s]+>/.source,
+  /(?:https?:\/\/|www\.)[^\s<>()]+/i.source,
+].join('|');
+
 /**
  * Finds unlinked plain-text mentions of `noteTitle` inside another note's Markdown
- * (strictly outside code blocks, inline code, and existing `[[...]]` wikilinks).
+ * (strictly outside code blocks, inline code, existing `[[...]]` wikilinks, link/image URL targets, and bare URLs).
  */
 export function findUnlinkedMentionSnippet(
   sourceMarkdown: string,
@@ -689,19 +862,83 @@ export function findUnlinkedMentionSnippet(
   if (trimmed.length < 3 || !sourceMarkdown) return null;
 
   const escaped = trimmed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const pattern = new RegExp(`(?<![A-Za-z0-9_])${escaped}(?![A-Za-z0-9_])`, 'i');
+  const pattern = new RegExp(`(?<![\\p{L}\\p{N}_])${escaped}(?![\\p{L}\\p{N}_])`, 'iu');
   const lines = sourceMarkdown.split('\n');
   let foundSnippet: string | null = null;
 
   transformOutsideCode(sourceMarkdown, (segment, lineIndex) => {
     if (foundSnippet) return segment;
-    // Strip existing wikilinks from the segment so linked mentions aren't double-counted
-    const withoutLinks = segment.replace(WIKILINK_REGEX, '');
-    if (pattern.test(withoutLinks)) {
+    const maskRegex = new RegExp(MASK_URL_TARGET_SOURCE, 'gi');
+    const masked = segment.replace(maskRegex, (match, linkLabel?: string) => {
+      if (linkLabel) {
+        return `${linkLabel}(${' '.repeat(Math.max(0, match.length - linkLabel.length - 2))})`;
+      }
+      return ' '.repeat(match.length);
+    });
+    if (pattern.test(masked)) {
       foundSnippet = cleanSnippet(lines[lineIndex] ?? segment);
     }
     return segment;
   });
 
   return foundSnippet;
+}
+
+/**
+ * Converts the first unlinked plain-text mention of `targetTitle` into `[[targetTitle]]`
+ * strictly outside fenced code blocks, inline code spans, existing `[[...]]` wikilinks,
+ * Markdown links/images, and bare URLs. Uses a callback replacer so `$` in titles is safe.
+ */
+export function linkFirstUnlinkedMentionOutsideCode(
+  markdown: string,
+  targetTitle: string,
+): { updated: string; changed: boolean } {
+  const trimmed = targetTitle.trim();
+  if (!markdown || !trimmed) {
+    return { updated: markdown, changed: false };
+  }
+
+  const escaped = trimmed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const pattern = new RegExp(`(?<![\\p{L}\\p{N}_])${escaped}(?![\\p{L}\\p{N}_])`, 'iu');
+  let changed = false;
+
+  const updated = transformOutsideCode(markdown, (segment) => {
+    if (changed) return segment;
+
+    const skipRegex = new RegExp(SKIP_MENTION_SOURCE, 'gi');
+    let out = '';
+    let cursor = 0;
+    let match: RegExpExecArray | null;
+
+    while ((match = skipRegex.exec(segment)) !== null) {
+      if (!changed && match.index > cursor) {
+        const plain = segment.slice(cursor, match.index);
+        if (pattern.test(plain)) {
+          changed = true;
+          out += plain.replace(pattern, () => `[[${trimmed}]]`);
+        } else {
+          out += plain;
+        }
+      } else if (match.index > cursor) {
+        out += segment.slice(cursor, match.index);
+      }
+
+      out += match[0];
+      cursor = match.index + match[0].length;
+    }
+
+    if (cursor < segment.length) {
+      const tail = segment.slice(cursor);
+      if (!changed && pattern.test(tail)) {
+        changed = true;
+        out += tail.replace(pattern, () => `[[${trimmed}]]`);
+      } else {
+        out += tail;
+      }
+    }
+
+    return out;
+  });
+
+  return { updated, changed };
 }

@@ -2,20 +2,61 @@ import type { Env } from '../types';
 
 const NINETY_DAYS_MS = 90 * 24 * 60 * 60 * 1000;
 const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
+const SCAN_PAGE_SIZE = 100;
+const DELETE_BATCH_SIZE = 50;
 
 export interface GcSummary {
   purgedNotes: number;
   purgedFolders: number;
   purgedUnusedAttachmentRows: number;
   deletedR2Orphans: number;
+  purgedOAuthCodes: number;
+  purgedOAuthTokens: number;
+  purgedOAuthClients: number;
+}
+
+function isMissingTableError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return msg.toLowerCase().includes('no such table');
+}
+
+interface CandidateAttachment {
+  id: string;
+  r2_key: string;
+  encodedKey: string;
+}
+
+function markReferencedAttachments(
+  rows: Array<{ content_md?: string | null; content_json?: string | null }>,
+  unreferenced: Map<string, CandidateAttachment>,
+): void {
+  if (unreferenced.size === 0 || rows.length === 0) return;
+
+  for (const row of rows) {
+    const md = row.content_md ?? '';
+    const json = row.content_json ?? '';
+    if (!md && !json) continue;
+
+    for (const [id, att] of unreferenced.entries()) {
+      if (
+        (md && (md.includes(att.r2_key) || md.includes(att.encodedKey))) ||
+        (json && (json.includes(att.r2_key) || json.includes(att.encodedKey)))
+      ) {
+        unreferenced.delete(id);
+      }
+    }
+    if (unreferenced.size === 0) return;
+  }
 }
 
 /**
  * Weekly Cron Garbage Collection (PRD §7.2):
  * 1. Tombstone Purge (D1): permanently delete rows in notes and folders with deleted_at > 90 days old.
- * 2. Unreferenced Attachment Cleanup (D1): remove attachment rows older than 30 days whose r2_key
- *    is no longer referenced in any active note or revision.
+ * 2. Cross-note Unreferenced Attachment Cleanup (D1): remove attachment rows older than 30 days
+ *    whose r2_key (raw or URL-encoded) is no longer referenced in ANY active note or ANY revision,
+ *    using paginated batch scans instead of N+1 per-attachment queries.
  * 3. Orphan Attachment GC (R2): scan R2 objects older than 30 days not referenced in D1 attachments table.
+ * 4. OAuth Cleanup (D1): purge expired oauth_codes, expired oauth_tokens, and stale unused oauth_clients (>90d).
  */
 export async function runWeeklyGarbageCollection(
   env: Env,
@@ -37,7 +78,7 @@ export async function runWeeklyGarbageCollection(
     .bind(tombstoneCutoff)
     .run();
 
-  // 2. Prune D1 attachment rows > 30 days old that were removed from note bodies & revisions
+  // 2. Cross-note & revision set-based check for D1 attachments > 30 days old
   let purgedUnusedAttachmentRows = 0;
   const oldAttachments = await env.DB.prepare(
     'SELECT id, note_id, r2_key FROM attachments WHERE created_at < ?',
@@ -45,29 +86,59 @@ export async function runWeeklyGarbageCollection(
     .bind(r2OrphanCutoff)
     .all<{ id: string; note_id: string; r2_key: string }>();
 
+  const unreferenced = new Map<string, CandidateAttachment>();
   for (const att of oldAttachments.results ?? []) {
-    const encodedKey = encodeURIComponent(att.r2_key);
-    const refInNote = await env.DB.prepare(
-      `SELECT 1 AS found FROM notes
-       WHERE id = ? AND (instr(content_md, ?) > 0 OR instr(content_md, ?) > 0 OR instr(content_json, ?) > 0 OR instr(content_json, ?) > 0)
-       LIMIT 1`,
-    )
-      .bind(att.note_id, att.r2_key, encodedKey, att.r2_key, encodedKey)
-      .first<{ found: number }>();
+    unreferenced.set(att.id, {
+      id: att.id,
+      r2_key: att.r2_key,
+      encodedKey: encodeURIComponent(att.r2_key),
+    });
+  }
 
-    if (refInNote) continue;
+  if (unreferenced.size > 0) {
+    // Scan ALL active notes in pages
+    let lastNoteId = '';
+    while (unreferenced.size > 0) {
+      const page = await env.DB.prepare(
+        'SELECT id, content_md, content_json FROM notes WHERE deleted_at IS NULL AND id > ? ORDER BY id ASC LIMIT ?',
+      )
+        .bind(lastNoteId, SCAN_PAGE_SIZE)
+        .all<{ id?: string; content_md?: string | null; content_json?: string | null }>();
+      const rows = page.results ?? [];
+      if (rows.length === 0) break;
 
-    const refInRev = await env.DB.prepare(
-      `SELECT 1 AS found FROM note_revisions
-       WHERE note_id = ? AND (instr(content_md, ?) > 0 OR instr(content_md, ?) > 0 OR instr(content_json, ?) > 0 OR instr(content_json, ?) > 0)
-       LIMIT 1`,
-    )
-      .bind(att.note_id, att.r2_key, encodedKey, att.r2_key, encodedKey)
-      .first<{ found: number }>();
+      markReferencedAttachments(rows, unreferenced);
 
-    if (!refInRev) {
-      const delRes = await env.DB.prepare('DELETE FROM attachments WHERE id = ?')
-        .bind(att.id)
+      const nextId = rows[rows.length - 1]?.id;
+      if (!nextId || nextId === lastNoteId || rows.length < SCAN_PAGE_SIZE) break;
+      lastNoteId = nextId;
+    }
+
+    // Scan ALL note_revisions in pages
+    let lastRevId = '';
+    while (unreferenced.size > 0) {
+      const page = await env.DB.prepare(
+        'SELECT id, content_md, content_json FROM note_revisions WHERE id > ? ORDER BY id ASC LIMIT ?',
+      )
+        .bind(lastRevId, SCAN_PAGE_SIZE)
+        .all<{ id?: string; content_md?: string | null; content_json?: string | null }>();
+      const rows = page.results ?? [];
+      if (rows.length === 0) break;
+
+      markReferencedAttachments(rows, unreferenced);
+
+      const nextId = rows[rows.length - 1]?.id;
+      if (!nextId || nextId === lastRevId || rows.length < SCAN_PAGE_SIZE) break;
+      lastRevId = nextId;
+    }
+
+    // Delete truly unreferenced attachment rows in batches
+    const idsToDelete = Array.from(unreferenced.keys());
+    for (let i = 0; i < idsToDelete.length; i += DELETE_BATCH_SIZE) {
+      const chunk = idsToDelete.slice(i, i + DELETE_BATCH_SIZE);
+      const placeholders = chunk.map(() => '?').join(', ');
+      const delRes = await env.DB.prepare(`DELETE FROM attachments WHERE id IN (${placeholders})`)
+        .bind(...chunk)
         .run();
       purgedUnusedAttachmentRows += delRes.meta.changes ?? 0;
     }
@@ -108,10 +179,44 @@ export async function runWeeklyGarbageCollection(
     cursor = listed.truncated ? listed.cursor : undefined;
   }
 
+  // 4. OAuth cleanup: expired codes, expired tokens, and stale unused clients (>90d)
+  let purgedOAuthCodes = 0;
+  let purgedOAuthTokens = 0;
+  let purgedOAuthClients = 0;
+
+  try {
+    const codesRes = await env.DB.prepare('DELETE FROM oauth_codes WHERE expires_at < ?')
+      .bind(nowMs)
+      .run();
+    purgedOAuthCodes = codesRes.meta.changes ?? 0;
+
+    const tokensRes = await env.DB.prepare('DELETE FROM oauth_tokens WHERE refresh_expires_at < ?')
+      .bind(nowMs)
+      .run();
+    purgedOAuthTokens = tokensRes.meta.changes ?? 0;
+
+    const clientsRes = await env.DB.prepare(
+      `DELETE FROM oauth_clients
+       WHERE created_at < ?
+         AND NOT EXISTS (SELECT 1 FROM oauth_tokens t WHERE t.client_id = oauth_clients.client_id)
+         AND NOT EXISTS (SELECT 1 FROM oauth_codes c WHERE c.client_id = oauth_clients.client_id)`,
+    )
+      .bind(tombstoneCutoff)
+      .run();
+    purgedOAuthClients = clientsRes.meta.changes ?? 0;
+  } catch (err) {
+    if (!isMissingTableError(err)) {
+      throw err;
+    }
+  }
+
   return {
     purgedNotes: deletedNotesRes.meta.changes ?? 0,
     purgedFolders: deletedFoldersRes.meta.changes ?? 0,
     purgedUnusedAttachmentRows,
     deletedR2Orphans,
+    purgedOAuthCodes,
+    purgedOAuthTokens,
+    purgedOAuthClients,
   };
 }
