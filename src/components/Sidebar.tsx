@@ -140,6 +140,44 @@ export function Sidebar({
   } | null>(null);
   const actionMenuRef = useRef<HTMLDivElement>(null);
 
+  // Resizable vertical split between Folders tree (top) and Notes list (bottom)
+  const SPLIT_STORAGE_KEY = 'mynotes-sidebar-folder-split-pct';
+  const DEFAULT_SPLIT_PCT = 62;
+  const MIN_SPLIT_PCT = 25;
+  const MAX_SPLIT_PCT = 88;
+  const [folderSplitPct, setFolderSplitPct] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem(SPLIT_STORAGE_KEY));
+      if (Number.isFinite(saved) && saved >= MIN_SPLIT_PCT && saved <= MAX_SPLIT_PCT) {
+        return saved;
+      }
+    } catch {
+      // Ignore storage restrictions
+    }
+    return DEFAULT_SPLIT_PCT;
+  });
+  const [isResizingSplit, setIsResizingSplit] = useState(false);
+  const splitContainerRef = useRef<HTMLDivElement>(null);
+  const resizePointerIdRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(SPLIT_STORAGE_KEY, String(Math.round(folderSplitPct)));
+    } catch {
+      // Ignore storage restrictions
+    }
+  }, [folderSplitPct]);
+
+  const updateSplitFromClientY = (clientY: number) => {
+    const container = splitContainerRef.current;
+    if (!container) return;
+    const rect = container.getBoundingClientRect();
+    if (rect.height <= 0) return;
+    const pct = ((clientY - rect.top) / rect.height) * 100;
+    const clamped = Math.min(MAX_SPLIT_PCT, Math.max(MIN_SPLIT_PCT, pct));
+    setFolderSplitPct(clamped);
+  };
+
   useEffect(() => {
     return () => {
       if (expandHoverTimerRef.current) {
@@ -806,10 +844,16 @@ export function Sidebar({
         </div>
       </div>
 
-      {/* Navigation + Folders + Note List */}
-      <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+      {/* Navigation + Folders + Resizable Divider + Note List */}
+      <div
+        ref={splitContainerRef}
+        className="flex min-h-0 flex-1 flex-col overflow-hidden"
+      >
         {/* Top Views & Folders */}
-        <div className="max-h-[45%] overflow-y-auto px-2.5 pb-2">
+        <div
+          style={{ flex: `0 0 ${folderSplitPct}%` }}
+          className="min-h-0 overflow-y-auto px-2.5 pb-2"
+        >
           <div className="space-y-0.5">
             <NavItem
               active={filter.kind === 'all'}
@@ -1013,8 +1057,65 @@ export function Sidebar({
           )}
         </div>
 
+        {/* Draggable Horizontal Resize Handle (mouse & touch) */}
+        <div
+          role="separator"
+          tabIndex={0}
+          aria-orientation="horizontal"
+          aria-label="Atur tinggi daftar folder"
+          aria-valuemin={MIN_SPLIT_PCT}
+          aria-valuemax={MAX_SPLIT_PCT}
+          aria-valuenow={Math.round(folderSplitPct)}
+          title="Tarik ke atas/bawah untuk mengubah tinggi folder (klik 2x untuk reset)"
+          onDoubleClick={() => setFolderSplitPct(DEFAULT_SPLIT_PCT)}
+          onKeyDown={(e) => {
+            if (e.key === 'ArrowDown') {
+              e.preventDefault();
+              setFolderSplitPct((p) => Math.min(MAX_SPLIT_PCT, p + 5));
+            } else if (e.key === 'ArrowUp') {
+              e.preventDefault();
+              setFolderSplitPct((p) => Math.max(MIN_SPLIT_PCT, p - 5));
+            }
+          }}
+          onPointerDown={(e) => {
+            e.preventDefault();
+            resizePointerIdRef.current = e.pointerId;
+            setIsResizingSplit(true);
+            e.currentTarget.setPointerCapture(e.pointerId);
+            updateSplitFromClientY(e.clientY);
+          }}
+          onPointerMove={(e) => {
+            if (resizePointerIdRef.current !== e.pointerId) return;
+            updateSplitFromClientY(e.clientY);
+          }}
+          onPointerUp={(e) => {
+            if (resizePointerIdRef.current !== e.pointerId) return;
+            resizePointerIdRef.current = null;
+            setIsResizingSplit(false);
+          }}
+          onPointerCancel={(e) => {
+            if (resizePointerIdRef.current !== e.pointerId) return;
+            resizePointerIdRef.current = null;
+            setIsResizingSplit(false);
+          }}
+          className={`group/resize relative flex h-3.5 shrink-0 touch-none select-none cursor-row-resize items-center justify-center border-y transition-colors ${
+            isResizingSplit
+              ? 'border-[var(--accent)]/50 bg-[var(--accent)]/12'
+              : 'border-[var(--border-subtle)] bg-[var(--surface-sidebar)] hover:bg-[var(--surface-hover)]'
+          }`}
+        >
+          <span
+            aria-hidden="true"
+            className={`h-1 w-10 rounded-full transition-colors ${
+              isResizingSplit
+                ? 'bg-[var(--accent)]'
+                : 'bg-[var(--text-muted)]/35 group-hover/resize:bg-[var(--text-muted)]/70'
+            }`}
+          />
+        </div>
+
         {/* Filtered Notes List */}
-        <div className="flex min-h-0 flex-1 flex-col border-t border-[var(--border-subtle)]">
+        <div className="flex min-h-0 flex-1 flex-col">
           <div className="flex items-center justify-between px-3.5 py-2 text-[10px] font-semibold tracking-wider text-[var(--text-muted)] uppercase">
             <span className="truncate">
               {filter.kind === 'trash'
