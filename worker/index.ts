@@ -9,6 +9,8 @@ import type {
   SearchResultItem,
 } from '../shared/types';
 import { runWeeklyGarbageCollection } from './cron/gc';
+import { mcpAuthMiddleware } from './mcp/auth';
+import { handleMcpRequest } from './mcp/server';
 import { cfAccessAuthMiddleware } from './middleware/auth';
 import type { AuthVariables, Env } from './types';
 import { sanitizeFts5Query } from './utils/ftsSanitizer';
@@ -190,6 +192,12 @@ export function createApp() {
     console.error('[MyNotes API Error]', message);
     return c.json({ error: 'internal_error', message: 'Unexpected server error' }, 500);
   });
+
+  // Streamable HTTP Model Context Protocol (MCP) endpoint for AI agents (Bearer MCP_API_KEY or Access JWT)
+  app.use('/mcp', mcpAuthMiddleware);
+  app.use('/mcp/*', mcpAuthMiddleware);
+  app.all('/mcp', handleMcpRequest);
+  app.all('/mcp/*', handleMcpRequest);
 
   // Protect all /api/* routes with Cloudflare Access JWT verification
   app.use('/api/*', cfAccessAuthMiddleware);

@@ -5,6 +5,7 @@ export interface Env {
   CF_ACCESS_TEAM_DOMAIN?: string;
   CF_ACCESS_AUD?: string;
   OWNER_EMAIL?: string;
+  MCP_API_KEY?: string;
   DEV_BYPASS_AUTH?: string;
 }
 
