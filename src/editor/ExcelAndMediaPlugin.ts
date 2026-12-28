@@ -1,6 +1,6 @@
 import { Extension } from '@tiptap/core';
 import { Plugin, PluginKey } from '@tiptap/pm/state';
-import { parseClipboardTable } from '@/editor/excelPasteParser';
+import { parseClipboardTable, sanitizePastedDocumentHtml } from '@/editor/excelPasteParser';
 import { parseCsvText, parseXlsxArrayBuffer } from '@/editor/xlsxParser';
 import { dataUriToBlob, uploadOrQueueImage } from '@/sync/imageUpload';
 
@@ -11,6 +11,26 @@ export interface ExcelAndMediaOptions {
 }
 
 const excelAndMediaPluginKey = new PluginKey('excel-and-media-paste');
+
+/**
+ * Checks whether clipboard HTML has visible text content outside of <img> tags.
+ * Used to distinguish an image-only paste from a Word/Docs/web document paste
+ * that also places a preview bitmap in `clipboard.items`.
+ */
+function hasMeaningfulDocumentContent(html: string, plainText: string): boolean {
+  if (plainText.trim().length > 0) {
+    return true;
+  }
+  if (!html) return false;
+  const stripped = html
+    .replace(/<style[\s\S]*?<\/style>/gi, '')
+    .replace(/<script[\s\S]*?<\/script>/gi, '')
+    .replace(/<img[^>]*>/gi, '')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/gi, ' ')
+    .trim();
+  return stripped.length > 0;
+}
 
 export const ExcelAndMediaExtension = Extension.create<ExcelAndMediaOptions>({
   name: 'excelAndMedia',
@@ -37,7 +57,7 @@ export const ExcelAndMediaExtension = Extension.create<ExcelAndMediaOptions>({
           .chain()
           .focus()
           .setImage({
-            src: result.isPending ? result.src : result.src,
+            src: result.src,
             alt: fileName.replace(/\.[^/.]+$/, ''),
           })
           .run();
@@ -51,6 +71,55 @@ export const ExcelAndMediaExtension = Extension.create<ExcelAndMediaOptions>({
       }
     };
 
+    /**
+     * Preserves the ENTIRE pasted HTML document while converting any embedded
+     * base64 `data:image/...` URIs into WebP attachments (R2 or offline queue).
+     */
+    const handleRichDocumentWithEmbeddedImages = async (rawHtml: string) => {
+      const noteId = options.getNoteId();
+      const cleanedHtml = sanitizePastedDocumentHtml(rawHtml);
+      const doc = new DOMParser().parseFromString(cleanedHtml, 'text/html');
+      const dataImages = Array.from(doc.body.querySelectorAll('img')).filter((img) =>
+        /^data:image\//i.test(img.getAttribute('src') ?? ''),
+      );
+
+      let uploadedCount = 0;
+      if (dataImages.length > 0 && noteId) {
+        options.onToast?.(`Processing ${dataImages.length} embedded image(s) to WebP…`);
+        for (let i = 0; i < dataImages.length; i++) {
+          const img = dataImages[i];
+          const src = img.getAttribute('src') ?? '';
+          const blob = dataUriToBlob(src);
+          if (!blob) {
+            img.remove();
+            continue;
+          }
+          try {
+            const alt = (img.getAttribute('alt') || `pasted-image-${i + 1}`).trim();
+            const result = await uploadOrQueueImage(noteId, blob, `${alt}.png`);
+            img.setAttribute('src', result.src);
+            uploadedCount++;
+          } catch {
+            // Strip failed base64 image so D1 base64 guard never rejects the note
+            img.remove();
+          }
+        }
+      } else {
+        // Strip base64 images if no active noteId
+        dataImages.forEach((img) => img.remove());
+      }
+
+      editor
+        .chain()
+        .focus()
+        .insertContent(doc.body.innerHTML, { parseOptions: { preserveWhitespace: false } })
+        .run();
+
+      if (uploadedCount > 0) {
+        options.onToast?.(`Pasted document with ${uploadedCount} image(s) converted to WebP`);
+      }
+    };
+
     const handleSpreadsheetFile = async (file: File) => {
       try {
         const lower = file.name.toLowerCase();
@@ -61,14 +130,17 @@ export const ExcelAndMediaExtension = Extension.create<ExcelAndMediaOptions>({
         editor
           .chain()
           .focus()
-          .insertContent({
-            type: 'dataGrid',
-            attrs: {
-              title: payload.title || file.name,
-              columns: payload.columns,
-              rows: payload.rows,
+          .insertContent([
+            {
+              type: 'dataGrid',
+              attrs: {
+                title: payload.title || file.name,
+                columns: payload.columns,
+                rows: payload.rows,
+              },
             },
-          })
+            { type: 'paragraph' },
+          ])
           .run();
 
         options.onToast?.(
@@ -89,11 +161,20 @@ export const ExcelAndMediaExtension = Extension.create<ExcelAndMediaOptions>({
             const clipboard = event.clipboardData;
             if (!clipboard) return false;
 
-            // 1. Intercept pasted image files (Strict Ban on Base64 -> WebP -> R2)
+            // Inside a code block, always let ProseMirror paste raw plain text natively
+            if (editor.isActive('codeBlock')) {
+              return false;
+            }
+
+            const html = clipboard.getData('text/html');
+            const plainText = clipboard.getData('text/plain');
+            const hasDocumentText = hasMeaningfulDocumentContent(html, plainText);
+
+            // 1. Intercept IMAGE-ONLY pastes (do NOT hijack Word/Office docs that include both text and a bitmap preview)
             const imageItems = Array.from(clipboard.items).filter(
               (item) => item.kind === 'file' && item.type.startsWith('image/'),
             );
-            if (imageItems.length > 0) {
+            if (imageItems.length > 0 && !hasDocumentText) {
               event.preventDefault();
               for (const item of imageItems) {
                 const file = item.getAsFile();
@@ -104,23 +185,8 @@ export const ExcelAndMediaExtension = Extension.create<ExcelAndMediaOptions>({
               return true;
             }
 
-            const html = clipboard.getData('text/html');
-            const plainText = clipboard.getData('text/plain');
-
-            // 2. Intercept pasted HTML containing base64 data:image/... URIs
-            if (html && /src=["']data:image\//i.test(html)) {
-              const match = html.match(/src=["'](data:image\/[^"']+)["']/i);
-              if (match?.[1]) {
-                const blob = dataUriToBlob(match[1]);
-                if (blob) {
-                  event.preventDefault();
-                  void handleImageFile(blob, 'pasted-image.png');
-                  return true;
-                }
-              }
-            }
-
-            // 3. Custom Open-Source Excel/Sheets Paste Parser + 50-Row Threshold Rule
+            // 2. Standalone Excel/Sheets Table Paste + 50-Row Threshold Rule
+            //    (Returns null for mixed documents containing text outside a table or multiple tables)
             const parsedTable = parseClipboardTable(html, plainText);
             if (parsedTable) {
               event.preventDefault();
@@ -128,14 +194,17 @@ export const ExcelAndMediaExtension = Extension.create<ExcelAndMediaOptions>({
                 editor
                   .chain()
                   .focus()
-                  .insertContent({
-                    type: 'dataGrid',
-                    attrs: {
-                      title: `Pasted Table (${parsedTable.rowCount} rows)`,
-                      columns: parsedTable.columns,
-                      rows: parsedTable.rows,
+                  .insertContent([
+                    {
+                      type: 'dataGrid',
+                      attrs: {
+                        title: `Pasted Table (${parsedTable.rowCount} rows)`,
+                        columns: parsedTable.columns,
+                        rows: parsedTable.rows,
+                      },
                     },
-                  })
+                    { type: 'paragraph' },
+                  ])
                   .run();
                 options.onToast?.(
                   `Large table (${parsedTable.rowCount} rows > 50) converted to 60 FPS Virtualized Data Grid`,
@@ -149,6 +218,30 @@ export const ExcelAndMediaExtension = Extension.create<ExcelAndMediaOptions>({
               return true;
             }
 
+            // 3. Rich HTML document with embedded base64 data:image/... URIs:
+            //    Upload images to WebP/R2 AND preserve 100% of the document's text, headings, lists, and tables
+            if (html && /src=["']data:image\//i.test(html)) {
+              event.preventDefault();
+              void handleRichDocumentWithEmbeddedImages(html);
+              return true;
+            }
+
+            // 4. Rich HTML document from Word / Google Docs / Web pages:
+            //    Clean Office/Google Docs wrappers (e.g. <b style="font-weight:normal">) while preserving ALL content
+            if (html && hasDocumentText) {
+              const cleanedHtml = sanitizePastedDocumentHtml(html);
+              if (cleanedHtml.trim().length > 0) {
+                event.preventDefault();
+                editor
+                  .chain()
+                  .focus()
+                  .insertContent(cleanedHtml, { parseOptions: { preserveWhitespace: false } })
+                  .run();
+                return true;
+              }
+            }
+
+            // 5. Plain text paste: let ProseMirror insert the complete text natively
             return false;
           },
 
