@@ -16,6 +16,7 @@ import {
   Loader2,
   Monitor,
   Moon,
+  MoreVertical,
   Pencil,
   Pin,
   RefreshCw,
@@ -132,6 +133,12 @@ export function Sidebar({
   const [draggingFolderId, setDraggingFolderId] = useState<string | null>(null);
   const [dragOverTarget, setDragOverTarget] = useState<DropTarget>(null);
   const expandHoverTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [actionMenu, setActionMenu] = useState<{
+    kind: 'folder' | 'note';
+    id: string;
+    rect: DOMRect;
+  } | null>(null);
+  const actionMenuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     return () => {
@@ -140,6 +147,44 @@ export function Sidebar({
       }
     };
   }, []);
+
+  useEffect(() => {
+    if (!actionMenu) return;
+
+    const handlePointerDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (actionMenuRef.current && target && actionMenuRef.current.contains(target)) {
+        return;
+      }
+      if (
+        target instanceof Element &&
+        target.closest('[data-action-menu-trigger="true"]')
+      ) {
+        return;
+      }
+      setActionMenu(null);
+    };
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setActionMenu(null);
+      }
+    };
+
+    const handleDismiss = () => setActionMenu(null);
+
+    document.addEventListener('pointerdown', handlePointerDown);
+    window.addEventListener('keydown', handleKeyDown);
+    window.addEventListener('scroll', handleDismiss, true);
+    window.addEventListener('resize', handleDismiss);
+    return () => {
+      document.removeEventListener('pointerdown', handlePointerDown);
+      window.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('scroll', handleDismiss, true);
+      window.removeEventListener('resize', handleDismiss);
+    };
+  }, [actionMenu]);
 
   const activeFolders = useMemo(
     () =>
@@ -529,60 +574,30 @@ export function Sidebar({
             )}
 
             {!isRenaming && (
-              <div className="mynotes-reveal-actions absolute top-1/2 right-1 flex -translate-y-1/2 items-center gap-0.5 rounded-md bg-[var(--surface-sidebar)]/92 px-0.5 py-0.5 backdrop-blur-xs">
-                <button
-                  type="button"
-                  title="New note in folder"
-                  aria-label={`New note in ${folder.name}`}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setExpandedFolders((prev) => ({ ...prev, [folder.id]: true }));
-                    onCreateNote(folder.id);
-                  }}
-                  className="rounded p-0.5 text-[var(--text-muted)] hover:bg-[var(--surface-base)] hover:text-[var(--accent)]"
-                >
-                  <FilePlus2 className="h-3 w-3" />
-                </button>
-                <button
-                  type="button"
-                  title="Rename folder"
-                  aria-label={`Rename folder ${folder.name}`}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    startRenameFolder(folder);
-                  }}
-                  className="rounded p-0.5 text-[var(--text-muted)] hover:bg-[var(--surface-base)] hover:text-[var(--text-primary)]"
-                >
-                  <Pencil className="h-3 w-3" />
-                </button>
-                <button
-                  type="button"
-                  title="New subfolder"
-                  aria-label={`Create subfolder inside ${folder.name}`}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    cancelCreateFolderRef.current = false;
-                    setExpandedFolders((prev) => ({ ...prev, [folder.id]: true }));
-                    setCreatingFolderParent(folder.id);
-                    setNewFolderName('');
-                  }}
-                  className="rounded p-0.5 text-[var(--text-muted)] hover:bg-[var(--surface-base)] hover:text-[var(--text-primary)]"
-                >
-                  <FolderPlus className="h-3 w-3" />
-                </button>
-                <button
-                  type="button"
-                  title="Delete folder"
-                  aria-label={`Delete folder ${folder.name}`}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onDeleteFolder(folder.id);
-                  }}
-                  className="rounded p-0.5 text-[var(--text-muted)] hover:bg-red-500/10 hover:text-red-500"
-                >
-                  <Trash2 className="h-3 w-3" />
-                </button>
-              </div>
+              <button
+                type="button"
+                data-action-menu-trigger="true"
+                title={`Aksi folder ${folder.name}`}
+                aria-label={`Aksi folder ${folder.name}`}
+                aria-haspopup="menu"
+                aria-expanded={actionMenu?.kind === 'folder' && actionMenu.id === folder.id}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  setActionMenu((prev) =>
+                    prev?.kind === 'folder' && prev.id === folder.id
+                      ? null
+                      : { kind: 'folder', id: folder.id, rect },
+                  );
+                }}
+                className={`ml-0.5 shrink-0 rounded-md p-1 transition-colors ${
+                  actionMenu?.kind === 'folder' && actionMenu.id === folder.id
+                    ? 'bg-[var(--surface-base)] text-[var(--text-primary)]'
+                    : 'text-[var(--text-muted)] hover:bg-[var(--surface-base)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                <MoreVertical className="h-3.5 w-3.5" />
+              </button>
             )}
           </div>
 
@@ -1128,11 +1143,11 @@ export function Sidebar({
                                 ? note.title || 'Untitled'
                                 : `${note.title || 'Untitled'} (double-click to rename, drag to move to folder)`
                             }
-                            className={`min-w-0 flex-1 py-2 pr-3 text-left ${
+                            className={`min-w-0 flex-1 py-2 pr-1 text-left ${
                               isTrashed ? 'pl-3' : 'pl-1'
                             }`}
                           >
-                            <div className="flex items-center gap-1.5 pr-14">
+                            <div className="flex items-center gap-1.5">
                               {note.is_pinned && !isTrashed && (
                                 <Pin className="h-3 w-3 shrink-0 text-[var(--accent)]" />
                               )}
@@ -1153,66 +1168,30 @@ export function Sidebar({
                               )}
                             </div>
                           </button>
-                        </div>
-                      )}
-
-                      {!isRenaming && (
-                        <div className="mynotes-reveal-actions absolute top-2 right-1.5 flex items-center gap-0.5 rounded-md bg-[var(--surface-sidebar)]/85 backdrop-blur-xs">
-                          {isTrashed ? (
-                            <>
-                              <button
-                                type="button"
-                                title="Restore note"
-                                aria-label="Restore note"
-                                onClick={() => onRestoreNote(note.id)}
-                                className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--surface-base)] hover:text-emerald-500"
-                              >
-                                <RotateCcw className="h-3.5 w-3.5" />
-                              </button>
-                              <button
-                                type="button"
-                                title="Delete permanently"
-                                aria-label="Delete permanently"
-                                onClick={() => onDeleteNote(note.id, true)}
-                                className="rounded p-1 text-[var(--text-muted)] hover:bg-red-500/10 hover:text-red-500"
-                              >
-                                <Trash2 className="h-3.5 w-3.5" />
-                              </button>
-                            </>
-                          ) : (
-                            <>
-                              <button
-                                type="button"
-                                title="Rename note"
-                                aria-label={`Rename ${note.title || 'Untitled'}`}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  startRenameNote(note);
-                                }}
-                                className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--surface-base)] hover:text-[var(--text-primary)]"
-                              >
-                                <Pencil className="h-3 w-3" />
-                              </button>
-                              <button
-                                type="button"
-                                title={note.is_pinned ? 'Unpin' : 'Pin note'}
-                                aria-label={note.is_pinned ? 'Unpin' : 'Pin note'}
-                                onClick={() => onTogglePin(note.id)}
-                                className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--surface-base)] hover:text-[var(--accent)]"
-                              >
-                                <Pin className="h-3 w-3" />
-                              </button>
-                              <button
-                                type="button"
-                                title="Move to trash"
-                                aria-label="Move to trash"
-                                onClick={() => onDeleteNote(note.id, false)}
-                                className="rounded p-1 text-[var(--text-muted)] hover:bg-red-500/10 hover:text-red-500"
-                              >
-                                <Trash2 className="h-3 w-3" />
-                              </button>
-                            </>
-                          )}
+                          <button
+                            type="button"
+                            data-action-menu-trigger="true"
+                            title={`Aksi catatan ${note.title || 'Untitled'}`}
+                            aria-label={`Aksi catatan ${note.title || 'Untitled'}`}
+                            aria-haspopup="menu"
+                            aria-expanded={actionMenu?.kind === 'note' && actionMenu.id === note.id}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              const rect = e.currentTarget.getBoundingClientRect();
+                              setActionMenu((prev) =>
+                                prev?.kind === 'note' && prev.id === note.id
+                                  ? null
+                                  : { kind: 'note', id: note.id, rect },
+                              );
+                            }}
+                            className={`mt-1.5 mr-1 shrink-0 rounded-md p-1 transition-colors ${
+                              actionMenu?.kind === 'note' && actionMenu.id === note.id
+                                ? 'bg-[var(--surface-base)] text-[var(--text-primary)]'
+                                : 'text-[var(--text-muted)] hover:bg-[var(--surface-base)] hover:text-[var(--text-primary)]'
+                            }`}
+                          >
+                            <MoreVertical className="h-3.5 w-3.5" />
+                          </button>
                         </div>
                       )}
                     </div>
@@ -1318,6 +1297,172 @@ export function Sidebar({
           </div>
         </div>
       </div>
+
+      {/* Floating Three-Dot Action Menu (fixed to avoid overflow clipping on scrollable lists) */}
+      {actionMenu && (() => {
+        const menuWidth = 188;
+        const estimatedHeight = actionMenu.kind === 'folder' ? 168 : 132;
+        const left = Math.max(
+          8,
+          Math.min(actionMenu.rect.right - menuWidth, window.innerWidth - menuWidth - 8),
+        );
+        const openUpward =
+          actionMenu.rect.bottom + estimatedHeight + 12 > window.innerHeight &&
+          actionMenu.rect.top > estimatedHeight + 12;
+        const posStyle: React.CSSProperties = openUpward
+          ? { left, bottom: window.innerHeight - actionMenu.rect.top + 4, width: menuWidth }
+          : { left, top: actionMenu.rect.bottom + 4, width: menuWidth };
+
+        if (actionMenu.kind === 'folder') {
+          const folder = activeFolders.find((f) => f.id === actionMenu.id);
+          if (!folder) return null;
+          return (
+            <div
+              ref={actionMenuRef}
+              role="menu"
+              aria-label={`Menu folder ${folder.name}`}
+              style={posStyle}
+              className="fixed z-50 overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-elevated)] p-1 shadow-xl"
+            >
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setActionMenu(null);
+                  setExpandedFolders((prev) => ({ ...prev, [folder.id]: true }));
+                  onCreateNote(folder.id);
+                }}
+                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-[var(--text-primary)] hover:bg-[var(--surface-hover)]"
+              >
+                <FilePlus2 className="h-3.5 w-3.5 text-[var(--accent)]" />
+                <span>Catatan baru</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setActionMenu(null);
+                  startRenameFolder(folder);
+                }}
+                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-[var(--text-primary)] hover:bg-[var(--surface-hover)]"
+              >
+                <Pencil className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                <span>Ganti nama</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setActionMenu(null);
+                  cancelCreateFolderRef.current = false;
+                  setExpandedFolders((prev) => ({ ...prev, [folder.id]: true }));
+                  setCreatingFolderParent(folder.id);
+                  setNewFolderName('');
+                }}
+                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-[var(--text-primary)] hover:bg-[var(--surface-hover)]"
+              >
+                <FolderPlus className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                <span>Subfolder baru</span>
+              </button>
+              <div className="my-1 border-t border-[var(--border-subtle)]" />
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setActionMenu(null);
+                  onDeleteFolder(folder.id);
+                }}
+                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-red-500 hover:bg-red-500/10"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                <span>Hapus folder</span>
+              </button>
+            </div>
+          );
+        }
+
+        const note = notes.find((n) => n.id === actionMenu.id);
+        if (!note) return null;
+        const isTrashed = note.deleted_at !== null;
+        return (
+          <div
+            ref={actionMenuRef}
+            role="menu"
+            aria-label={`Menu catatan ${note.title || 'Untitled'}`}
+            style={posStyle}
+            className="fixed z-50 overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-elevated)] p-1 shadow-xl"
+          >
+            {isTrashed ? (
+              <>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setActionMenu(null);
+                    onRestoreNote(note.id);
+                  }}
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-emerald-600 hover:bg-emerald-500/10 dark:text-emerald-400"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  <span>Pulihkan</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setActionMenu(null);
+                    onDeleteNote(note.id, true);
+                  }}
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-red-500 hover:bg-red-500/10"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  <span>Hapus permanen</span>
+                </button>
+              </>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setActionMenu(null);
+                    startRenameNote(note);
+                  }}
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-[var(--text-primary)] hover:bg-[var(--surface-hover)]"
+                >
+                  <Pencil className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                  <span>Ganti nama</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setActionMenu(null);
+                    onTogglePin(note.id);
+                  }}
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-[var(--text-primary)] hover:bg-[var(--surface-hover)]"
+                >
+                  <Pin className="h-3.5 w-3.5 text-[var(--accent)]" />
+                  <span>{note.is_pinned ? 'Lepas pin' : 'Pin catatan'}</span>
+                </button>
+                <div className="my-1 border-t border-[var(--border-subtle)]" />
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setActionMenu(null);
+                    onDeleteNote(note.id, false);
+                  }}
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-red-500 hover:bg-red-500/10"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  <span>Pindah ke Trash</span>
+                </button>
+              </>
+            )}
+          </div>
+        );
+      })()}
     </aside>
   );
 }
