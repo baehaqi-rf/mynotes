@@ -31,7 +31,7 @@
     }
   ],
   "triggers": {
-    "crons": ["0 3 * * 0"]
+    "crons": ["0 3 * * SUN"]
   },
   "vars": {
     "CF_ACCESS_TEAM_DOMAIN": "your-team.cloudflareaccess.com",
