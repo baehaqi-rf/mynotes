@@ -1,4 +1,9 @@
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
+import {
+  decodeTransportPayload,
+  InvalidEncodedPayloadError,
+  PayloadTooLargeError,
+} from '../shared/payloadCodec';
 import type {
   AttachmentRecord,
   ExportBatchNote,
@@ -189,6 +194,12 @@ export function createApp() {
   // Structured global error handler
   app.onError((err, c) => {
     const message = err instanceof Error ? err.message : 'Internal server error';
+    if (err instanceof PayloadTooLargeError) {
+      return c.json({ error: 'payload_too_large', message }, 413);
+    }
+    if (err instanceof InvalidEncodedPayloadError) {
+      return c.json({ error: 'bad_request', message }, 400);
+    }
     if (err instanceof SyntaxError || /JSON/i.test(message)) {
       return c.json({ error: 'bad_request', message: 'Invalid JSON request body' }, 400);
     }
@@ -492,7 +503,8 @@ export function createApp() {
 
   // 5. POST /api/notes — Create note (or imported .md) with atomic sync_counter increment
   app.post('/api/notes', async (c) => {
-    const body = await c.req.json<{
+    const rawBody = await c.req.json<unknown>();
+    const body = await decodeTransportPayload<{
       id?: string;
       folder_id?: string | null;
       title?: string;
@@ -500,7 +512,7 @@ export function createApp() {
       content_md?: string;
       tags?: string[];
       is_pinned?: boolean;
-    }>();
+    }>(rawBody);
 
     const id = body.id?.trim() || crypto.randomUUID();
     const folderId = await resolveValidFolderId(c.env.DB, body.folder_id);
@@ -553,10 +565,11 @@ export function createApp() {
     return c.json(mapNoteRow(created), 201);
   });
 
-  // 6. PUT /api/notes/:id — Update note with Optimistic Concurrency (409 Conflict) & Micro-Versioning
-  app.put('/api/notes/:id', async (c) => {
+  // 6. PUT /api/notes/:id & POST /api/notes/:id/update — Update note with Optimistic Concurrency (409 Conflict) & Micro-Versioning
+  const handleUpdateNote = async (c: Context<{ Bindings: Env; Variables: AuthVariables }>) => {
     const id = c.req.param('id');
-    const body = await c.req.json<{
+    const rawBody = await c.req.json<unknown>();
+    const body = await decodeTransportPayload<{
       folder_id?: string | null;
       title?: string;
       content_json?: string;
@@ -566,7 +579,7 @@ export function createApp() {
       version?: number;
       force?: boolean;
       restore?: boolean;
-    }>();
+    }>(rawBody);
 
     const existing = await c.env.DB.prepare('SELECT * FROM notes WHERE id = ?')
       .bind(id)
@@ -673,7 +686,10 @@ export function createApp() {
     const results = await c.env.DB.batch(statements);
     const updatedRow = results[results.length - 1].results?.[0] as unknown as RawNoteRow;
     return c.json(mapNoteRow(updatedRow));
-  });
+  };
+
+  app.put('/api/notes/:id', handleUpdateNote);
+  app.post('/api/notes/:id/update', handleUpdateNote);
 
   // 7. DELETE /api/notes/:id — Soft Delete (Tombstone) or Hard Delete (?hard=true)
   app.delete('/api/notes/:id', async (c) => {

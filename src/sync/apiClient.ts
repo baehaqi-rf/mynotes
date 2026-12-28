@@ -1,3 +1,4 @@
+import { encodeTransportPayload } from '@shared/payloadCodec';
 import type {
   AttachmentRecord,
   ConflictErrorPayload,
@@ -38,6 +39,45 @@ export class ApiError extends Error {
 }
 
 /**
+ * Verifies whether the user's Cloudflare Access session is genuinely expired by probing
+ * the lightweight `/api/health` endpoint. Prevents corporate proxies / WAF 403/302 blocks
+ * on large write requests from falsely locking the app into an infinite "Login Ulang" loop.
+ */
+async function probeSessionStatus(): Promise<'alive' | 'expired' | 'network_error'> {
+  try {
+    const probe = await fetch('/api/health', {
+      method: 'GET',
+      redirect: 'manual',
+      credentials: 'same-origin',
+      cache: 'no-store',
+    });
+
+    if (
+      probe.type === 'opaqueredirect' ||
+      probe.status === 0 ||
+      probe.status === 401 ||
+      probe.status === 403
+    ) {
+      return 'expired';
+    }
+
+    if (!probe.ok) {
+      return 'network_error';
+    }
+
+    const contentType = probe.headers.get('content-type') || '';
+    if (!contentType.toLowerCase().includes('application/json')) {
+      return 'expired';
+    }
+
+    const data = (await probe.json()) as { ok?: boolean };
+    return data?.ok === true ? 'alive' : 'expired';
+  } catch {
+    return 'network_error';
+  }
+}
+
+/**
  * Hardened fetch wrapper (PRD §3.6):
  * Always passes `{ redirect: 'manual' }` so Cloudflare Access 302 login redirects
  * surface cleanly as `opaqueredirect` instead of silently failing CORS or returning HTML.
@@ -55,19 +95,68 @@ async function apiFetch<T>(url: string, init: RequestInit = {}): Promise<T> {
     },
   });
 
-  // Detect Cloudflare Access session expiry (opaque redirect, 401, 403)
+  // Detect potential Cloudflare Access session expiry (opaque redirect, 401, 403)
   if (
     response.type === 'opaqueredirect' ||
     response.status === 0 ||
     response.status === 401 ||
     response.status === 403
   ) {
-    throw new SessionExpiredError();
+    if (url === '/api/health') {
+      throw new SessionExpiredError();
+    }
+
+    const sessionStatus = await probeSessionStatus();
+    if (sessionStatus === 'expired') {
+      throw new SessionExpiredError();
+    }
+    if (sessionStatus === 'network_error') {
+      throw new TypeError('Koneksi terputus saat memverifikasi sesi');
+    }
+
+    // Session is confirmed alive — the rejection came from an upstream proxy/WAF or endpoint policy
+    let serverMessage = '';
+    if (response.status === 401 || response.status === 403) {
+      const contentType = response.headers.get('content-type') || '';
+      if (contentType.toLowerCase().includes('application/json')) {
+        try {
+          const errBody = (await response.json()) as { message?: string; error?: string };
+          serverMessage = errBody.message || errBody.error || '';
+        } catch {
+          // Ignore non-JSON error body
+        }
+      }
+    }
+
+    if (response.type === 'opaqueredirect' || response.status === 0) {
+      throw new ApiError(
+        403,
+        'Request simpan diblokir/dialihkan oleh proxy atau firewall jaringan (sesi login masih aktif).',
+      );
+    }
+
+    throw new ApiError(
+      response.status,
+      serverMessage ||
+        `Request ditolak jaringan/proxy (HTTP ${response.status}) — sesi login masih aktif.`,
+    );
   }
 
   if (response.status === 409) {
     const payload = (await response.json()) as ConflictErrorPayload;
     throw new ConflictError(payload);
+  }
+
+  if (response.status === 413) {
+    let message =
+      'Catatan terlalu besar untuk disimpan ke server (batas ukuran D1). Coba pecah menjadi beberapa catatan.';
+    try {
+      const errBody = (await response.json()) as { message?: string };
+      if (errBody.message) message = errBody.message;
+    } catch {
+      // Keep default message
+    }
+    throw new ApiError(413, message);
   }
 
   if (!response.ok) {
@@ -106,7 +195,7 @@ export const apiClient = {
     );
   },
 
-  createNote(payload: {
+  async createNote(payload: {
     id: string;
     folder_id: string | null;
     title: string;
@@ -115,13 +204,14 @@ export const apiClient = {
     tags: string[];
     is_pinned: boolean;
   }): Promise<NoteRecord> {
+    const encoded = await encodeTransportPayload(payload);
     return apiFetch<NoteRecord>('/api/notes', {
       method: 'POST',
-      body: JSON.stringify(payload),
+      body: JSON.stringify(encoded),
     });
   },
 
-  updateNote(
+  async updateNote(
     id: string,
     payload: {
       folder_id?: string | null;
@@ -135,9 +225,10 @@ export const apiClient = {
       restore?: boolean;
     },
   ): Promise<NoteRecord> {
-    return apiFetch<NoteRecord>(`/api/notes/${encodeURIComponent(id)}`, {
-      method: 'PUT',
-      body: JSON.stringify(payload),
+    const encoded = await encodeTransportPayload(payload);
+    return apiFetch<NoteRecord>(`/api/notes/${encodeURIComponent(id)}/update`, {
+      method: 'POST',
+      body: JSON.stringify(encoded),
     });
   },
 

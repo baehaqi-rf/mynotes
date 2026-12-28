@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { encodeTransportPayload } from '../shared/payloadCodec';
 import { createApp } from '../worker/index';
 import { runWeeklyGarbageCollection } from '../worker/cron/gc';
 import type { Env } from '../worker/types';
@@ -300,5 +301,127 @@ describe('Worker API security & resilience', () => {
     expect(logoutRes.status).toBe(302);
     expect(logoutRes.headers.get('Location')).toBe('/cdn-cgi/access/logout');
     expect(logoutRes.headers.get('Cache-Control')).toContain('no-store');
+  });
+
+  it('accepts gzip+base64 compressed note payloads via POST /api/notes/:id/update', async () => {
+    const app = createApp();
+    let savedContentMd = '';
+    let savedTitle = '';
+
+    const existingRow = {
+      id: 'note-js',
+      folder_id: null,
+      title: 'app.js',
+      content_json: '{}',
+      content_md: 'old',
+      tags: '[]',
+      is_pinned: 0,
+      version: 4,
+      sync_seq: 76,
+      created_at: 1000,
+      updated_at: 1000,
+      deleted_at: null,
+    };
+
+    const { env } = createMockEnv({
+      onDbPrepare: (sql, args) => {
+        if (sql.startsWith('SELECT * FROM notes WHERE id = ?')) {
+          return {
+            first: existingRow,
+            results: [
+              {
+                ...existingRow,
+                title: savedTitle || existingRow.title,
+                content_md: savedContentMd || existingRow.content_md,
+                version: 5,
+                sync_seq: 77,
+              },
+            ],
+          };
+        }
+        if (sql.includes('UPDATE notes')) {
+          savedTitle = String(args[1] ?? '');
+          savedContentMd = String(args[3] ?? '');
+          return { changes: 1 };
+        }
+        return undefined;
+      },
+    });
+
+    const largeJs = Array.from(
+      { length: 280 },
+      (_, idx) => `document.addEventListener('click', () => console.log(${idx}));`,
+    ).join('\n');
+
+    const encoded = await encodeTransportPayload({
+      title: 'app.js',
+      content_md: largeJs,
+      content_json: JSON.stringify({ type: 'doc', content: [{ type: 'text', text: largeJs }] }),
+      version: 4,
+    });
+
+    const res = await app.request(
+      '/api/notes/note-js/update',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(encoded),
+      },
+      env,
+    );
+
+    expect(res.status).toBe(200);
+    const updated = (await res.json()) as { version: number; content_md: string; title: string };
+    expect(updated.version).toBe(5);
+    expect(updated.title).toBe('app.js');
+    expect(savedContentMd).toBe(largeJs);
+  });
+
+  it('still rejects inline base64 images hidden inside gzip+base64 payloads with 400', async () => {
+    const app = createApp();
+    const { env } = createMockEnv();
+    const fakePngBase64 = `data:image/png;base64,${'B'.repeat(160)}`;
+
+    const encoded = await encodeTransportPayload({
+      title: 'Smuggled image',
+      content_md: `![](${fakePngBase64})`,
+      content_json: '{}',
+    });
+
+    const res = await app.request(
+      '/api/notes',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(encoded),
+      },
+      env,
+    );
+
+    expect(res.status).toBe(400);
+    const body = (await res.json()) as { error: string };
+    expect(body.error).toBe('base64_image_forbidden');
+  });
+
+  it('rejects corrupted gzip+base64 payload envelopes with 400', async () => {
+    const app = createApp();
+    const { env } = createMockEnv();
+
+    const res = await app.request(
+      '/api/notes',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          encoding: 'gzip+base64',
+          encoded_payload: btoa('corrupted-not-gzip'),
+        }),
+      },
+      env,
+    );
+
+    expect(res.status).toBe(400);
+    const body = (await res.json()) as { error: string };
+    expect(body.error).toBe('bad_request');
   });
 });

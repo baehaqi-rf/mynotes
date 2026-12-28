@@ -546,6 +546,31 @@ export function App() {
         </div>
       )}
 
+      {/* Sync Error Banner (non-auth push/network/size errors — draft remains safe in IndexedDB) */}
+      {syncState.status === 'error' && syncState.errorMessage && (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-2 border-b border-red-500/30 bg-red-500/12 px-4 py-2 text-xs font-medium text-red-700 dark:text-red-200"
+        >
+          <span className="flex min-w-0 items-center gap-2">
+            <AlertTriangle className="h-4 w-4 shrink-0 text-red-500" />
+            <span className="break-words">
+              Gagal sinkronisasi ke cloud (draft tetap aman di lokal): {syncState.errorMessage}
+            </span>
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              void syncEngine.syncNow();
+            }}
+            className="inline-flex shrink-0 items-center gap-1 rounded-md bg-red-600 px-3 py-1 text-xs font-semibold text-white hover:bg-red-700"
+          >
+            <RefreshCw className="h-3 w-3" />
+            Coba Lagi
+          </button>
+        </div>
+      )}
+
       {/* Main 2-Pane Workspace (Overlay drawer on < md screens, persistent 2-pane on >= md) */}
       <div className="relative flex min-h-0 flex-1 overflow-hidden">
         {sidebarOpen && (

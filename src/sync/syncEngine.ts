@@ -157,9 +157,12 @@ class SyncEngine {
   };
 
   private handleFocusOrVisible = () => {
-    if (navigator.onLine && this.state.status !== 'session_expired') {
-      void this.pullDelta();
+    if (!navigator.onLine) return;
+    if (this.state.status === 'session_expired') {
+      void this.syncNow();
+      return;
     }
+    void this.pullDelta();
   };
 
   private handleVisibilityChange = () => {
@@ -312,7 +315,15 @@ class SyncEngine {
       }
     }
     await this.flushOutbox();
+    const afterPush = this.state;
+    if (afterPush.status === 'session_expired' || afterPush.status === 'conflict') {
+      return;
+    }
+    const preservedError = afterPush.status === 'error' ? afterPush.errorMessage : null;
     await this.pullDelta();
+    if (preservedError && this.state.status === 'idle') {
+      this.setState({ status: 'error', errorMessage: preservedError });
+    }
   }
 
   // --- Local-First Mutations (0ms write to IndexedDB + Outbox Queue) ---
