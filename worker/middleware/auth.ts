@@ -258,8 +258,13 @@ export async function cfAccessAuthMiddleware(
     return;
   }
 
+  const isReloginRoute = c.req.path === '/api/auth/relogin';
   const token = extractJwtFromRequest(c.req.raw);
   if (!token) {
+    if (isReloginRoute) {
+      c.header('Cache-Control', 'no-store, no-cache, must-revalidate');
+      return c.redirect('/cdn-cgi/access/logout', 302);
+    }
     return c.json({ error: 'unauthorized', message: 'Missing Cloudflare Access JWT' }, 401);
   }
 
@@ -281,6 +286,10 @@ export async function cfAccessAuthMiddleware(
   });
 
   if (!result.valid) {
+    if (isReloginRoute) {
+      c.header('Cache-Control', 'no-store, no-cache, must-revalidate');
+      return c.redirect('/cdn-cgi/access/logout', 302);
+    }
     const status = result.reason === 'JWT email does not match owner' ? 403 : 401;
     return c.json({ error: 'unauthorized', message: result.reason }, status);
   }

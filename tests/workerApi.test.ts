@@ -279,4 +279,26 @@ describe('Worker API security & resilience', () => {
     const body = (await res.json()) as { error: string };
     expect(body.error).toBe('invalid_parent');
   });
+
+  it('redirects /api/auth/relogin to / with no-store when authenticated, and to /cdn-cgi/access/logout when unauthenticated', async () => {
+    const app = createApp();
+    const { env } = createMockEnv();
+
+    const okRes = await app.request('/api/auth/relogin?t=123', {}, env);
+    expect(okRes.status).toBe(302);
+    expect(okRes.headers.get('Location')).toBe('/');
+    expect(okRes.headers.get('Cache-Control')).toContain('no-store');
+
+    const unauthEnv: Env = {
+      ...env,
+      DEV_BYPASS_AUTH: undefined,
+      CF_ACCESS_TEAM_DOMAIN: 'example.cloudflareaccess.com',
+      CF_ACCESS_AUD: 'test-aud',
+      OWNER_EMAIL: 'owner@example.com',
+    };
+    const logoutRes = await app.request('/api/auth/relogin?t=123', {}, unauthEnv);
+    expect(logoutRes.status).toBe(302);
+    expect(logoutRes.headers.get('Location')).toBe('/cdn-cgi/access/logout');
+    expect(logoutRes.headers.get('Cache-Control')).toContain('no-store');
+  });
 });

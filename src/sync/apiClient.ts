@@ -86,6 +86,10 @@ async function apiFetch<T>(url: string, init: RequestInit = {}): Promise<T> {
 }
 
 export const apiClient = {
+  checkHealth(): Promise<{ ok: boolean; user_email: string; timestamp: number }> {
+    return apiFetch<{ ok: boolean; user_email: string; timestamp: number }>('/api/health');
+  },
+
   getWorkspace(): Promise<WorkspaceResponse> {
     return apiFetch<WorkspaceResponse>('/api/workspace');
   },

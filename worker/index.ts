@@ -203,6 +203,13 @@ export function createApp() {
     });
   });
 
+  // Top-level re-authentication bounce: never cached, triggers Cloudflare Access login if expired,
+  // then redirects cleanly back to the SPA root once authenticated.
+  app.get('/api/auth/relogin', (c) => {
+    c.header('Cache-Control', 'no-store, no-cache, must-revalidate');
+    return c.redirect('/', 302);
+  });
+
   // 1. GET /api/workspace — Initial Hydration (metadata only, includes Trash notes so they stay recoverable across devices)
   app.get('/api/workspace', async (c) => {
     const [foldersRes, notesRes, seqRes] = await c.env.DB.batch([

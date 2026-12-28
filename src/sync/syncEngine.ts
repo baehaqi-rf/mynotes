@@ -298,6 +298,19 @@ class SyncEngine {
       this.setState({ status: 'offline' });
       return;
     }
+    if (this.state.status === 'session_expired') {
+      try {
+        const health = await apiClient.checkHealth();
+        this.setState({
+          status: 'idle',
+          userEmail: health.user_email || this.state.userEmail,
+          errorMessage: null,
+        });
+      } catch (err) {
+        this.handleSyncError(err);
+        return;
+      }
+    }
     await this.flushOutbox();
     await this.pullDelta();
   }

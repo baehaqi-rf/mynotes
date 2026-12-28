@@ -521,14 +521,28 @@ export function App() {
             <AlertTriangle className="h-4 w-4 shrink-0 text-amber-500" />
             Sesi Login Habis — Draft Aman di Lokal, Klik untuk Login Ulang
           </span>
-          <button
-            type="button"
-            onClick={() => window.location.reload()}
-            className="inline-flex items-center gap-1 rounded-md bg-amber-600 px-3 py-1 text-xs font-semibold text-white hover:bg-amber-700"
-          >
-            <RefreshCw className="h-3 w-3" />
-            Login Ulang
-          </button>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => {
+                window.location.assign(`/api/auth/relogin?t=${Date.now()}`);
+              }}
+              className="inline-flex items-center gap-1 rounded-md bg-amber-600 px-3 py-1 text-xs font-semibold text-white hover:bg-amber-700"
+            >
+              <RefreshCw className="h-3 w-3" />
+              Login Ulang
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                window.location.assign('/cdn-cgi/access/logout');
+              }}
+              title="Hapus cookie Cloudflare Access yang bermasalah tanpa menghapus draft lokal"
+              className="inline-flex items-center gap-1 rounded-md border border-amber-600/40 bg-transparent px-2.5 py-1 text-xs font-semibold text-amber-800 hover:bg-amber-600/15 dark:text-amber-200"
+            >
+              Reset Sesi
+            </button>
+          </div>
         </div>
       )}
 
