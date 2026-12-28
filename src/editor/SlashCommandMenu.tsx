@@ -100,18 +100,21 @@ const SLASH_COMMANDS: SlashCommandItem[] = [
       editor
         .chain()
         .focus()
-        .insertContent({
-          type: 'dataGrid',
-          attrs: {
-            title: 'Data Grid',
-            columns: ['Column A', 'Column B', 'Column C', 'Column D'],
-            rows: [
-              ['', '', '', ''],
-              ['', '', '', ''],
-              ['', '', '', ''],
-            ],
+        .insertContent([
+          {
+            type: 'dataGrid',
+            attrs: {
+              title: 'Data Grid',
+              columns: ['Column A', 'Column B', 'Column C', 'Column D'],
+              rows: [
+                ['', '', '', ''],
+                ['', '', '', ''],
+                ['', '', '', ''],
+              ],
+            },
           },
-        })
+          { type: 'paragraph' },
+        ])
         .run(),
   },
   {

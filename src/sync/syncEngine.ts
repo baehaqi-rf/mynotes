@@ -285,22 +285,27 @@ class SyncEngine {
         .filter((item) => item.entity_type === 'note' && item.operation !== 'delete' && item.operation !== 'hard_delete')
         .first();
 
-      const payload = {
+      const payload: Record<string, unknown> = {
         id: note.id,
         folder_id: note.folder_id,
         title: note.title,
-        content_json: note.content_json,
-        content_md: note.content_md,
         tags: note.tags,
         is_pinned: note.is_pinned,
         version: note.version,
       };
+      if (operation === 'create' || note.is_content_loaded) {
+        payload.content_json = note.content_json;
+        payload.content_md = note.content_md;
+      }
 
       if (existingOutbox && existingOutbox.id !== undefined) {
         await db.outbox.update(existingOutbox.id, {
           // Preserve 'create' if the note hasn't been created on the server yet
           operation: existingOutbox.operation === 'create' ? 'create' : operation,
-          payload,
+          payload: {
+            ...existingOutbox.payload,
+            ...payload,
+          },
           created_at: Date.now(),
         });
       } else {

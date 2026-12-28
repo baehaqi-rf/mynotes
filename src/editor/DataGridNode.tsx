@@ -14,12 +14,15 @@ import { useVirtualizer } from '@tanstack/react-virtual';
 import {
   ArrowDownUp,
   Check,
+  Columns3,
   Copy,
   Download,
+  Pencil,
   Plus,
   Search,
   Table2,
   Trash2,
+  X,
 } from 'lucide-react';
 import { tableToCsv, tableToMarkdown } from '@/editor/markdownSerializer';
 
@@ -40,6 +43,8 @@ function DataGridView({ node, updateAttributes, deleteNode, extension }: NodeVie
   const [copiedMd, setCopiedMd] = useState(false);
   const [editingCell, setEditingCell] = useState<{ rowIdx: number; colIdx: number } | null>(null);
   const [editValue, setEditValue] = useState('');
+  const [editingHeaderCol, setEditingHeaderCol] = useState<number | null>(null);
+  const [editHeaderValue, setEditHeaderValue] = useState('');
 
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const onToast = extension.options.onToast as ((msg: string) => void) | undefined;
@@ -49,6 +54,55 @@ function DataGridView({ node, updateAttributes, deleteNode, extension }: NodeVie
     [rows],
   );
 
+  const commitCellEdit = (rowIdx: number, colIdx: number, value: string) => {
+    const nextRows = rows.map((r, idx) => {
+      if (idx !== rowIdx) return r;
+      const copy = Array.from({ length: Math.max(columns.length, r.length) }, (_, i) => r[i] ?? '');
+      copy[colIdx] = value;
+      return copy;
+    });
+    updateAttributes({ rows: nextRows });
+    setEditingCell(null);
+  };
+
+  const startCellEdit = (rowIdx: number, colIdx: number) => {
+    const current = rows[rowIdx]?.[colIdx] ?? '';
+    setEditingHeaderCol(null);
+    setEditingCell({ rowIdx, colIdx });
+    setEditValue(current);
+  };
+
+  const commitHeaderEdit = (colIdx: number, value: string) => {
+    const trimmed = value.trim() || `Column ${colIdx + 1}`;
+    const nextColumns = columns.map((c, idx) => (idx === colIdx ? trimmed : c));
+    updateAttributes({ columns: nextColumns });
+    setEditingHeaderCol(null);
+  };
+
+  const handleDeleteRow = (rowIdx: number) => {
+    const nextRows = rows.filter((_, idx) => idx !== rowIdx);
+    updateAttributes({ rows: nextRows });
+    if (editingCell?.rowIdx === rowIdx) {
+      setEditingCell(null);
+    }
+  };
+
+  const handleAddColumn = () => {
+    const nextName = `Column ${columns.length + 1}`;
+    const nextColumns = [...columns, nextName];
+    const nextRows = rows.map((r) => [...r, '']);
+    updateAttributes({ columns: nextColumns, rows: nextRows });
+  };
+
+  const handleDeleteColumn = (colIdx: number) => {
+    if (columns.length <= 1) return;
+    const nextColumns = columns.filter((_, idx) => idx !== colIdx);
+    const nextRows = rows.map((r) => r.filter((_, idx) => idx !== colIdx));
+    updateAttributes({ columns: nextColumns, rows: nextRows });
+    if (editingCell?.colIdx === colIdx) setEditingCell(null);
+    if (editingHeaderCol === colIdx) setEditingHeaderCol(null);
+  };
+
   const columnHelper = createColumnHelper<IndexedRow>();
 
   const tableColumns = useMemo(
@@ -56,12 +110,27 @@ function DataGridView({ node, updateAttributes, deleteNode, extension }: NodeVie
       columnHelper.display({
         id: '__rownum',
         header: '#',
-        size: 54,
-        cell: (info) => (
-          <span className="font-mono text-[11px] text-[var(--text-muted)]">
-            {info.row.original.__rowIdx + 1}
-          </span>
-        ),
+        size: 58,
+        cell: (info) => {
+          const rowIdx = info.row.original.__rowIdx;
+          return (
+            <div className="group/row flex items-center justify-between gap-1">
+              <span className="font-mono text-[11px] text-[var(--text-muted)]">{rowIdx + 1}</span>
+              <button
+                type="button"
+                title="Delete row"
+                aria-label={`Delete row ${rowIdx + 1}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  handleDeleteRow(rowIdx);
+                }}
+                className="rounded p-0.5 text-[var(--text-muted)] opacity-0 transition-opacity hover:bg-red-500/10 hover:text-red-500 group-hover/row:opacity-100 focus-visible:opacity-100"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            </div>
+          );
+        },
       }),
       ...columns.map((colName, colIdx) =>
         columnHelper.accessor((row) => row.cells[colIdx] ?? '', {
@@ -81,45 +150,59 @@ function DataGridView({ node, updateAttributes, deleteNode, extension }: NodeVie
                   autoFocus
                   value={editValue}
                   onChange={(e) => setEditValue(e.target.value)}
-                  onBlur={() => {
-                    const nextRows = rows.map((r, idx) => {
-                      if (idx !== rowIdx) return r;
-                      const copy = [...r];
-                      copy[colIdx] = editValue;
-                      return copy;
-                    });
-                    updateAttributes({ rows: nextRows });
-                    setEditingCell(null);
-                  }}
+                  onBlur={() => commitCellEdit(rowIdx, colIdx, editValue)}
                   onKeyDown={(e) => {
+                    e.stopPropagation();
                     if (e.key === 'Enter') {
-                      (e.target as HTMLInputElement).blur();
+                      e.preventDefault();
+                      commitCellEdit(rowIdx, colIdx, editValue);
+                      if (rowIdx + 1 < rows.length) {
+                        startCellEdit(rowIdx + 1, colIdx);
+                      }
+                    } else if (e.key === 'Tab') {
+                      e.preventDefault();
+                      commitCellEdit(rowIdx, colIdx, editValue);
+                      const nextCol = e.shiftKey ? colIdx - 1 : colIdx + 1;
+                      if (nextCol >= 0 && nextCol < columns.length) {
+                        startCellEdit(rowIdx, nextCol);
+                      } else if (!e.shiftKey && rowIdx + 1 < rows.length) {
+                        startCellEdit(rowIdx + 1, 0);
+                      } else if (e.shiftKey && rowIdx - 1 >= 0) {
+                        startCellEdit(rowIdx - 1, columns.length - 1);
+                      }
                     } else if (e.key === 'Escape') {
+                      e.preventDefault();
                       setEditingCell(null);
                     }
                   }}
-                  className="w-full rounded bg-[var(--surface-base)] px-1.5 py-0.5 font-mono text-xs text-[var(--text-primary)] outline-1 outline-[var(--accent)]"
+                  className="w-full rounded bg-[var(--surface-base)] px-1.5 py-0.5 font-mono text-xs text-[var(--text-primary)] outline-2 outline-[var(--accent)]"
                 />
               );
             }
 
             return (
-              <div
-                onDoubleClick={() => {
-                  setEditingCell({ rowIdx, colIdx });
-                  setEditValue(value);
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  startCellEdit(rowIdx, colIdx);
                 }}
-                title={value}
-                className="truncate font-mono text-xs text-[var(--text-primary)]"
+                title={value || 'Click to edit cell'}
+                className="flex min-h-[24px] w-full cursor-text items-center truncate rounded px-1 py-0.5 text-left font-mono text-xs text-[var(--text-primary)] hover:bg-[var(--surface-active)]/50 focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
               >
-                {value}
-              </div>
+                {value ? (
+                  <span className="truncate">{value}</span>
+                ) : (
+                  <span className="text-[var(--text-muted)]/40 select-none">Empty</span>
+                )}
+              </button>
             );
           },
         }),
       ),
     ],
-    [columnHelper, columns, editValue, editingCell, rows, updateAttributes],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [columns, editValue, editingCell, rows],
   );
 
   const table = useReactTable({
@@ -145,7 +228,7 @@ function DataGridView({ node, updateAttributes, deleteNode, extension }: NodeVie
   const rowVirtualizer = useVirtualizer({
     count: tableRows.length,
     getScrollElement: () => scrollContainerRef.current,
-    estimateSize: () => 34,
+    estimateSize: () => 36,
     overscan: 12,
   });
 
@@ -178,12 +261,19 @@ function DataGridView({ node, updateAttributes, deleteNode, extension }: NodeVie
 
   const handleAddRow = () => {
     const emptyRow = columns.map(() => '');
+    const nextIdx = rows.length;
     updateAttributes({ rows: [...rows, emptyRow] });
+    queueMicrotask(() => {
+      setEditingCell({ rowIdx: nextIdx, colIdx: 0 });
+      setEditValue('');
+    });
   };
 
   return (
     <NodeViewWrapper
       contentEditable={false}
+      onMouseDown={(e: React.MouseEvent) => e.stopPropagation()}
+      onKeyDown={(e: React.KeyboardEvent) => e.stopPropagation()}
       className="mynotes-datagrid my-5 overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-elevated)] shadow-xs"
     >
       {/* Data Grid Toolbar */}
@@ -221,6 +311,15 @@ function DataGridView({ node, updateAttributes, deleteNode, extension }: NodeVie
           >
             <Plus className="h-3.5 w-3.5" />
             Row
+          </button>
+
+          <button
+            type="button"
+            onClick={handleAddColumn}
+            className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--surface-base)] px-2 py-1 text-[11px] font-medium text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]"
+          >
+            <Columns3 className="h-3.5 w-3.5" />
+            +Col
           </button>
 
           <button
@@ -266,25 +365,99 @@ function DataGridView({ node, updateAttributes, deleteNode, extension }: NodeVie
           <thead className="sticky top-0 z-10 bg-[var(--surface-code-header)] shadow-2xs">
             {table.getHeaderGroups().map((headerGroup) => (
               <tr key={headerGroup.id}>
-                {headerGroup.headers.map((header) => {
+                {headerGroup.headers.map((header, headerIdx) => {
                   const canSort = header.column.getCanSort();
+                  const colIdx = headerIdx - 1;
+                  const isDataCol = colIdx >= 0;
+                  const isEditingHeader = isDataCol && editingHeaderCol === colIdx;
                   return (
                     <th
                       key={header.id}
                       style={{ minWidth: header.getSize() }}
-                      onClick={canSort ? header.column.getToggleSortingHandler() : undefined}
-                      className={`border-r border-b border-[var(--border-subtle)] px-2.5 py-2 font-mono text-[11px] font-semibold tracking-wide text-[var(--text-secondary)] uppercase ${
-                        canSort ? 'cursor-pointer select-none hover:bg-[var(--surface-hover)]' : ''
-                      }`}
+                      className="group/col border-r border-b border-[var(--border-subtle)] px-2.5 py-2 font-mono text-[11px] font-semibold tracking-wide text-[var(--text-secondary)]"
                     >
-                      <div className="flex items-center justify-between gap-1">
-                        <span className="truncate">
-                          {flexRender(header.column.columnDef.header, header.getContext())}
-                        </span>
-                        {canSort && (
-                          <ArrowDownUp className="h-3 w-3 shrink-0 opacity-50" />
-                        )}
-                      </div>
+                      {isEditingHeader ? (
+                        <input
+                          type="text"
+                          autoFocus
+                          value={editHeaderValue}
+                          onChange={(e) => setEditHeaderValue(e.target.value)}
+                          onBlur={() => commitHeaderEdit(colIdx, editHeaderValue)}
+                          onKeyDown={(e) => {
+                            e.stopPropagation();
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              commitHeaderEdit(colIdx, editHeaderValue);
+                            } else if (e.key === 'Escape') {
+                              e.preventDefault();
+                              setEditingHeaderCol(null);
+                            }
+                          }}
+                          className="w-full rounded bg-[var(--surface-base)] px-1.5 py-0.5 font-mono text-[11px] font-semibold text-[var(--text-primary)] outline-2 outline-[var(--accent)]"
+                        />
+                      ) : (
+                        <div className="flex items-center justify-between gap-1">
+                          <button
+                            type="button"
+                            onClick={
+                              canSort
+                                ? header.column.getToggleSortingHandler()
+                                : undefined
+                            }
+                            onDoubleClick={
+                              isDataCol
+                                ? (e) => {
+                                    e.stopPropagation();
+                                    setEditingCell(null);
+                                    setEditingHeaderCol(colIdx);
+                                    setEditHeaderValue(columns[colIdx] ?? '');
+                                  }
+                                : undefined
+                            }
+                            className={`flex min-w-0 flex-1 items-center gap-1 truncate text-left uppercase ${
+                              canSort ? 'cursor-pointer hover:text-[var(--text-primary)]' : ''
+                            }`}
+                          >
+                            <span className="truncate">
+                              {flexRender(header.column.columnDef.header, header.getContext())}
+                            </span>
+                            {canSort && <ArrowDownUp className="h-3 w-3 shrink-0 opacity-50" />}
+                          </button>
+
+                          {isDataCol && (
+                            <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-hover/col:opacity-100 focus-within:opacity-100">
+                              <button
+                                type="button"
+                                title="Rename column"
+                                aria-label={`Rename column ${columns[colIdx]}`}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setEditingCell(null);
+                                  setEditingHeaderCol(colIdx);
+                                  setEditHeaderValue(columns[colIdx] ?? '');
+                                }}
+                                className="rounded p-0.5 text-[var(--text-muted)] hover:bg-[var(--surface-base)] hover:text-[var(--text-primary)]"
+                              >
+                                <Pencil className="h-2.5 w-2.5" />
+                              </button>
+                              {columns.length > 1 && (
+                                <button
+                                  type="button"
+                                  title="Delete column"
+                                  aria-label={`Delete column ${columns[colIdx]}`}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    handleDeleteColumn(colIdx);
+                                  }}
+                                  className="rounded p-0.5 text-[var(--text-muted)] hover:bg-red-500/10 hover:text-red-500"
+                                >
+                                  <X className="h-2.5 w-2.5" />
+                                </button>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      )}
                     </th>
                   );
                 })}
@@ -313,7 +486,7 @@ function DataGridView({ node, updateAttributes, deleteNode, extension }: NodeVie
                   {row.getVisibleCells().map((cell) => (
                     <td
                       key={cell.id}
-                      className="max-w-[260px] border-r border-[var(--border-subtle)]/60 px-2.5 py-1.5"
+                      className="max-w-[260px] border-r border-[var(--border-subtle)]/60 px-2 py-1"
                     >
                       {flexRender(cell.column.columnDef.cell, cell.getContext())}
                     </td>
@@ -339,7 +512,7 @@ function DataGridView({ node, updateAttributes, deleteNode, extension }: NodeVie
       </div>
 
       <div className="border-t border-[var(--border-subtle)] bg-[var(--surface-code-header)]/60 px-3 py-1 text-[11px] text-[var(--text-muted)]">
-        Virtualized 60 FPS Grid · Double-click any cell to edit · Click column headers to sort
+        Virtualized 60 FPS Grid · Click any cell to edit (Tab / Enter to move) · Double-click column header to rename
       </div>
     </NodeViewWrapper>
   );
@@ -353,7 +526,7 @@ export const DataGridNode = Node.create<DataGridExtensionOptions>({
   name: 'dataGrid',
   group: 'block',
   atom: true,
-  draggable: true,
+  draggable: false,
 
   addOptions() {
     return {
@@ -384,6 +557,9 @@ export const DataGridNode = Node.create<DataGridExtensionOptions>({
   },
 
   addNodeView() {
-    return ReactNodeViewRenderer(DataGridView);
+    return ReactNodeViewRenderer(DataGridView, {
+      stopEvent: () => true,
+      ignoreMutation: () => true,
+    });
   },
 });

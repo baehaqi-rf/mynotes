@@ -53,12 +53,15 @@ interface NoteEditorProps {
   note: LocalNote;
   rawMode: boolean;
   onToggleRawMode: () => void;
-  onChangeNote: (patch: {
-    title?: string;
-    content_json?: string;
-    content_md?: string;
-    tags?: string[];
-  }) => void;
+  onChangeNote: (
+    noteId: string,
+    patch: {
+      title?: string;
+      content_json?: string;
+      content_md?: string;
+      tags?: string[];
+    },
+  ) => void;
   onToast: (msg: string) => void;
   onMarkdownFileDrop: (file: File) => void;
 }
@@ -115,12 +118,32 @@ export function NoteEditor({
   const [isInTable, setIsInTable] = useState(false);
 
   const noteIdRef = useRef<string>(note.id);
+  const onChangeNoteRef = useRef(onChangeNote);
+  const onToastRef = useRef(onToast);
+  const onMarkdownFileDropRef = useRef(onMarkdownFileDrop);
   const isApplyingExternalRef = useRef(false);
+  const isTitleFocusedRef = useRef(false);
+  const lastLoadedNoteIdRef = useRef<string | null>(null);
+  const lastLoadedContentFlagRef = useRef<boolean>(false);
+  const lastEmittedJsonRef = useRef<string>(note.content_json);
+  const lastEmittedTitleRef = useRef<string>(note.title);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     noteIdRef.current = note.id;
   }, [note.id]);
+
+  useEffect(() => {
+    onChangeNoteRef.current = onChangeNote;
+  }, [onChangeNote]);
+
+  useEffect(() => {
+    onToastRef.current = onToast;
+  }, [onToast]);
+
+  useEffect(() => {
+    onMarkdownFileDropRef.current = onMarkdownFileDrop;
+  }, [onMarkdownFileDrop]);
 
   const checkWideContent = useCallback((doc: JSONContent) => {
     let wide = false;
@@ -153,12 +176,13 @@ export function NoteEditor({
         codeBlock: false,
         heading: { levels: [1, 2, 3] },
       }),
-      ShikiCodeBlock.configure({ onToast }),
-      DataGridNode.configure({ onToast }),
+      ShikiCodeBlock.configure({ onToast: (msg) => onToastRef.current(msg) }),
+      DataGridNode.configure({ onToast: (msg) => onToastRef.current(msg) }),
       TaskList,
       TaskItem.configure({ nested: true }),
       Table.configure({
         resizable: true,
+        cellMinWidth: 120,
         HTMLAttributes: { class: 'mynotes-table' },
       }),
       TableRow,
@@ -181,8 +205,8 @@ export function NoteEditor({
       Typography,
       ExcelAndMediaExtension.configure({
         getNoteId: () => noteIdRef.current,
-        onToast,
-        onMarkdownFileDrop,
+        onToast: (msg) => onToastRef.current(msg),
+        onMarkdownFileDrop: (file) => onMarkdownFileDropRef.current(file),
       }),
     ],
     editorProps: {
@@ -195,38 +219,87 @@ export function NoteEditor({
       const json = ed.getJSON();
       const contentJson = JSON.stringify(json);
       const contentMd = serializeTiptapToMarkdown(json);
+      lastEmittedJsonRef.current = contentJson;
       setRawMarkdown(contentMd);
+      setIsInTable(ed.isActive('table'));
       checkWideContent(json);
-      onChangeNote({ content_json: contentJson, content_md: contentMd });
+      onChangeNoteRef.current(noteIdRef.current, {
+        content_json: contentJson,
+        content_md: contentMd,
+      });
     },
     onSelectionUpdate({ editor: ed }) {
       setIsInTable(ed.isActive('table'));
     },
+    onTransaction({ editor: ed }) {
+      setIsInTable(ed.isActive('table'));
+    },
   });
 
-  // Sync editor content when switching notes or when cloud sync updates the note
-  const syncedRevisionKey = `${note.id}:${note.version}:${note.is_content_loaded}`;
+  // Sync editor content only when switching notes, finishing lazy-load, or receiving genuine external updates (revision restore / cloud conflict resolution / sidebar rename)
   useEffect(() => {
-    setTitle(note.title);
-    setRawMarkdown(note.content_md);
-    if (!editor) return;
+    const isNoteSwitch = lastLoadedNoteIdRef.current !== note.id;
+    const justFinishedLoading =
+      lastLoadedNoteIdRef.current === note.id &&
+      !lastLoadedContentFlagRef.current &&
+      note.is_content_loaded;
 
-    isApplyingExternalRef.current = true;
-    const parsedJson = parseSafeJson(note.content_json);
-    if (parsedJson) {
-      editor.commands.setContent(parsedJson, false);
-      checkWideContent(parsedJson);
-    } else if (note.content_md) {
-      editor.commands.setContent(parseMarkdownToTiptapHtml(note.content_md), false);
-      checkWideContent(editor.getJSON());
-    } else {
-      editor.commands.setContent('', false);
-      setHasWideContent(false);
+    if (isNoteSwitch || justFinishedLoading) {
+      lastLoadedNoteIdRef.current = note.id;
+      lastLoadedContentFlagRef.current = note.is_content_loaded;
+      lastEmittedTitleRef.current = note.title;
+      lastEmittedJsonRef.current = note.content_json;
+      setTitle(note.title);
+      setRawMarkdown(note.content_md);
+
+      if (!editor) return;
+      isApplyingExternalRef.current = true;
+      const parsedJson = parseSafeJson(note.content_json);
+      if (parsedJson) {
+        editor.commands.setContent(parsedJson, false);
+        checkWideContent(parsedJson);
+      } else if (note.content_md) {
+        editor.commands.setContent(parseMarkdownToTiptapHtml(note.content_md), false);
+        checkWideContent(editor.getJSON());
+      } else {
+        editor.commands.setContent('', false);
+        setHasWideContent(false);
+      }
+      setIsInTable(editor.isActive('table'));
+      queueMicrotask(() => {
+        isApplyingExternalRef.current = false;
+      });
+      return;
     }
-    queueMicrotask(() => {
-      isApplyingExternalRef.current = false;
-    });
-  }, [syncedRevisionKey, editor]);
+
+    // Same note: sync external title rename (e.g., from Sidebar) without clobbering active typing
+    if (!isTitleFocusedRef.current && note.title !== lastEmittedTitleRef.current) {
+      lastEmittedTitleRef.current = note.title;
+      setTitle(note.title);
+    }
+
+    // Same note: only re-apply Tiptap content if cloud/revision restore actually changed content_json
+    if (editor && note.is_content_loaded && note.content_json !== lastEmittedJsonRef.current) {
+      const currentEditorJson = JSON.stringify(editor.getJSON());
+      if (note.content_json !== currentEditorJson) {
+        lastEmittedJsonRef.current = note.content_json;
+        setRawMarkdown(note.content_md);
+        isApplyingExternalRef.current = true;
+        const parsedJson = parseSafeJson(note.content_json);
+        if (parsedJson) {
+          editor.commands.setContent(parsedJson, false);
+          checkWideContent(parsedJson);
+        } else if (note.content_md) {
+          editor.commands.setContent(parseMarkdownToTiptapHtml(note.content_md), false);
+          checkWideContent(editor.getJSON());
+        }
+        setIsInTable(editor.isActive('table'));
+        queueMicrotask(() => {
+          isApplyingExternalRef.current = false;
+        });
+      }
+    }
+  }, [note.id, note.version, note.is_content_loaded, note.title, note.content_json, note.content_md, editor, checkWideContent]);
 
   // Apply edits made in Raw Markdown mode back into Tiptap when switching back to Visual mode
   const prevRawModeRef = useRef(rawMode);
@@ -236,9 +309,11 @@ export function NoteEditor({
       const html = parseMarkdownToTiptapHtml(rawMarkdown);
       editor.commands.setContent(html, false);
       const json = editor.getJSON();
+      const contentJson = JSON.stringify(json);
+      lastEmittedJsonRef.current = contentJson;
       checkWideContent(json);
-      onChangeNote({
-        content_json: JSON.stringify(json),
+      onChangeNoteRef.current(noteIdRef.current, {
+        content_json: contentJson,
         content_md: rawMarkdown,
       });
       queueMicrotask(() => {
@@ -246,12 +321,60 @@ export function NoteEditor({
       });
     }
     prevRawModeRef.current = rawMode;
-  }, [rawMode, rawMarkdown, editor, checkWideContent, onChangeNote]);
+  }, [rawMode, rawMarkdown, editor, checkWideContent]);
 
   const handleTitleChange = (nextTitle: string) => {
     setTitle(nextTitle);
-    onChangeNote({ title: nextTitle });
+    lastEmittedTitleRef.current = nextTitle;
+    onChangeNoteRef.current(noteIdRef.current, { title: nextTitle });
   };
+
+  const handleInsertTable = useCallback(() => {
+    if (!editor) return;
+    if (editor.isActive('table')) {
+      // Cannot nest a table inside another table — insert at end of document instead
+      editor
+        .chain()
+        .focus('end')
+        .insertTable({ rows: 3, cols: 3, withHeaderRow: true })
+        .run();
+      return;
+    }
+    const ok = editor
+      .chain()
+      .focus()
+      .insertTable({ rows: 3, cols: 3, withHeaderRow: true })
+      .run();
+    if (!ok) {
+      editor
+        .chain()
+        .focus('end')
+        .insertTable({ rows: 3, cols: 3, withHeaderRow: true })
+        .run();
+    }
+  }, [editor]);
+
+  const handleInsertDataGrid = useCallback(() => {
+    if (!editor) return;
+    editor
+      .chain()
+      .focus()
+      .insertContent([
+        {
+          type: 'dataGrid',
+          attrs: {
+            title: 'Data Grid',
+            columns: ['Column A', 'Column B', 'Column C'],
+            rows: [
+              ['', '', ''],
+              ['', '', ''],
+            ],
+          },
+        },
+        { type: 'paragraph' },
+      ])
+      .run();
+  }, [editor]);
 
   const handleRawMarkdownChange = (nextMd: string) => {
     setRawMarkdown(nextMd);
@@ -261,10 +384,12 @@ export function NoteEditor({
       isApplyingExternalRef.current = true;
       editor.commands.setContent(html, false);
       const json = editor.getJSON();
+      const contentJson = JSON.stringify(json);
+      lastEmittedJsonRef.current = contentJson;
       isApplyingExternalRef.current = false;
-      onChangeNote({ content_md: nextMd, content_json: JSON.stringify(json) });
+      onChangeNoteRef.current(noteIdRef.current, { content_md: nextMd, content_json: contentJson });
     } else {
-      onChangeNote({ content_md: nextMd });
+      onChangeNoteRef.current(noteIdRef.current, { content_md: nextMd });
     }
   };
 
@@ -273,13 +398,15 @@ export function NoteEditor({
     const cleaned = tagInput.trim().replace(/^#/, '').slice(0, 36);
     if (!cleaned) return;
     if (!note.tags.some((t) => t.toLowerCase() === cleaned.toLowerCase())) {
-      onChangeNote({ tags: [...note.tags, cleaned] });
+      onChangeNoteRef.current(noteIdRef.current, { tags: [...note.tags, cleaned] });
     }
     setTagInput('');
   };
 
   const handleRemoveTag = (tagToRemove: string) => {
-    onChangeNote({ tags: note.tags.filter((t) => t !== tagToRemove) });
+    onChangeNoteRef.current(noteIdRef.current, {
+      tags: note.tags.filter((t) => t !== tagToRemove),
+    });
   };
 
   const handleTriggerImageUpload = useCallback(() => {
@@ -411,32 +538,14 @@ export function NoteEditor({
               </ToolbarButton>
               <ToolbarButton
                 active={editor.isActive('table')}
-                onClick={() =>
-                  editor.chain().focus().insertTable({ rows: 3, cols: 3, withHeaderRow: true }).run()
-                }
+                onClick={handleInsertTable}
                 label="Insert interactive table"
               >
                 <TableIcon className="h-4 w-4" />
               </ToolbarButton>
               <ToolbarButton
                 active={false}
-                onClick={() =>
-                  editor
-                    .chain()
-                    .focus()
-                    .insertContent({
-                      type: 'dataGrid',
-                      attrs: {
-                        title: 'Data Grid',
-                        columns: ['Column A', 'Column B', 'Column C'],
-                        rows: [
-                          ['', '', ''],
-                          ['', '', ''],
-                        ],
-                      },
-                    })
-                    .run()
-                }
+                onClick={handleInsertDataGrid}
                 label="Insert Virtualized Data Grid (60 FPS)"
               >
                 <Sheet className="h-4 w-4" />
@@ -494,7 +603,10 @@ export function NoteEditor({
 
       {/* Contextual Table Action Bar when cursor is inside a Tiptap Table (<= 50 rows) */}
       {!rawMode && editor && isInTable && (
-        <div className="flex flex-wrap items-center gap-1 border-b border-[var(--border-subtle)] bg-[var(--surface-code-header)] px-4 py-1.5 text-xs">
+        <div
+          onMouseDown={(e) => e.preventDefault()}
+          className="flex flex-wrap items-center gap-1 border-b border-[var(--border-subtle)] bg-[var(--surface-code-header)] px-4 py-1.5 text-xs"
+        >
           <span className="mr-1 font-medium text-[var(--text-muted)]">Table:</span>
           <button
             type="button"
@@ -567,6 +679,24 @@ export function NoteEditor({
           <input
             type="text"
             value={title}
+            onFocus={() => {
+              isTitleFocusedRef.current = true;
+            }}
+            onBlur={() => {
+              isTitleFocusedRef.current = false;
+              const normalized = title.trim() || 'Untitled';
+              if (normalized !== title) {
+                setTitle(normalized);
+                lastEmittedTitleRef.current = normalized;
+                onChangeNoteRef.current(noteIdRef.current, { title: normalized });
+              }
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                editor?.commands.focus('start');
+              }
+            }}
             onChange={(e) => handleTitleChange(e.target.value)}
             placeholder="Untitled note"
             aria-label="Note title"
@@ -659,6 +789,7 @@ function ToolbarButton({
   return (
     <button
       type="button"
+      onMouseDown={(e) => e.preventDefault()}
       onClick={onClick}
       title={label}
       aria-label={label}

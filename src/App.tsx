@@ -221,6 +221,21 @@ export function App() {
     [folders.length, showToast],
   );
 
+  const handleRenameFolder = useCallback(
+    async (folderId: string, name: string) => {
+      const current = await db.folders.get(folderId);
+      if (!current) return;
+      const trimmed = name.trim().slice(0, 120);
+      if (!trimmed || trimmed === current.name) return;
+      await syncEngine.saveFolderLocal(
+        { ...current, name: trimmed, updated_at: Date.now() },
+        'update',
+      );
+      showToast(`Renamed folder to "${trimmed}"`);
+    },
+    [showToast],
+  );
+
   const handleDeleteFolder = useCallback(
     async (folderId: string) => {
       await syncEngine.deleteFolderLocal(folderId);
@@ -233,27 +248,67 @@ export function App() {
   );
 
   const handleNoteChange = useCallback(
-    async (patch: {
-      title?: string;
-      content_json?: string;
-      content_md?: string;
-      tags?: string[];
-      folder_id?: string | null;
-      is_pinned?: boolean;
-    }) => {
-      if (!activeNoteId) return;
-      const current = await db.notes.get(activeNoteId);
+    async (
+      noteId: string,
+      patch: {
+        title?: string;
+        content_json?: string;
+        content_md?: string;
+        tags?: string[];
+        folder_id?: string | null;
+        is_pinned?: boolean;
+      },
+    ) => {
+      const current = await db.notes.get(noteId);
       if (!current) return;
 
       const updated: LocalNote = {
         ...current,
         ...patch,
         updated_at: Date.now(),
-        is_content_loaded: true,
+        is_content_loaded:
+          patch.content_json !== undefined || patch.content_md !== undefined
+            ? true
+            : current.is_content_loaded,
       };
       await syncEngine.saveNoteLocal(updated, 'update');
     },
-    [activeNoteId],
+    [],
+  );
+
+  const handleRenameNote = useCallback(
+    async (noteId: string, title: string) => {
+      const current = await db.notes.get(noteId);
+      if (!current) return;
+      const trimmed = title.trim().slice(0, 300);
+      if (!trimmed || trimmed === current.title) return;
+      await syncEngine.saveNoteLocal(
+        { ...current, title: trimmed, updated_at: Date.now() },
+        'update',
+      );
+      showToast(`Renamed to "${trimmed}"`);
+    },
+    [showToast],
+  );
+
+  const handleMoveNoteToFolder = useCallback(
+    async (noteId: string, folderId: string | null) => {
+      const current = await db.notes.get(noteId);
+      if (!current) return;
+      if (current.folder_id === folderId) return;
+
+      await syncEngine.saveNoteLocal(
+        { ...current, folder_id: folderId, updated_at: Date.now() },
+        'update',
+      );
+      if (folderId) {
+        const folder = await db.folders.get(folderId);
+        showToast(`Moved "${current.title || 'Untitled'}" to "${folder?.name ?? 'folder'}"`);
+      } else {
+        showToast(`Removed "${current.title || 'Untitled'}" from folder`);
+      }
+    },
+    [showToast],
   );
 
   const handleDeleteNote = useCallback(
@@ -377,7 +432,10 @@ export function App() {
             onSelectNote={handleSelectNote}
             onCreateNote={handleCreateNote}
             onCreateFolder={handleCreateFolder}
+            onRenameFolder={handleRenameFolder}
             onDeleteFolder={handleDeleteFolder}
+            onRenameNote={handleRenameNote}
+            onMoveNoteToFolder={handleMoveNoteToFolder}
             onDeleteNote={handleDeleteNote}
             onRestoreNote={handleRestoreNote}
             onTogglePin={handleTogglePin}
@@ -411,9 +469,10 @@ export function App() {
                     aria-label="Note folder"
                     value={activeNote.folder_id ?? ''}
                     onChange={(e) =>
-                      void handleNoteChange({
-                        folder_id: e.target.value ? e.target.value : null,
-                      })
+                      void handleMoveNoteToFolder(
+                        activeNote.id,
+                        e.target.value ? e.target.value : null,
+                      )
                     }
                     className="max-w-44 truncate rounded-md bg-transparent py-1 pr-2 text-xs font-medium text-[var(--text-secondary)] outline-none hover:bg-[var(--surface-hover)]"
                   >
@@ -486,7 +545,7 @@ export function App() {
                 note={activeNote}
                 rawMode={rawMode}
                 onToggleRawMode={() => setRawMode((prev) => !prev)}
-                onChangeNote={(patch) => void handleNoteChange(patch)}
+                onChangeNote={(noteId, patch) => void handleNoteChange(noteId, patch)}
                 onToast={showToast}
                 onMarkdownFileDrop={(file) => void handleImportMarkdownFiles([file])}
               />
