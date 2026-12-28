@@ -1,9 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Archive,
+  Brain,
+  CalendarDays,
   FileCode2,
   FilePlus2,
   FileText,
+  FolderKanban,
   PanelLeft,
   Search,
   ShieldAlert,
@@ -19,6 +22,9 @@ interface CommandPaletteModalProps {
   onClose: () => void;
   onSelectNote: (noteId: string) => void;
   onCreateNote: () => void;
+  onOpenDailyNote: () => void;
+  onOpenNeuralMap: () => void;
+  onSetupParaFolders: () => void;
   onToggleSidebar: () => void;
   onToggleRawMode: () => void;
   onExportZip: () => void;
@@ -48,6 +54,9 @@ export function CommandPaletteModal({
   onClose,
   onSelectNote,
   onCreateNote,
+  onOpenDailyNote,
+  onOpenNeuralMap,
+  onSetupParaFolders,
   onToggleSidebar,
   onToggleRawMode,
   onExportZip,
@@ -136,6 +145,36 @@ export function CommandPaletteModal({
   const quickActions = useMemo(
     () => [
       {
+        id: 'daily-note',
+        label: "Open Today's Daily Note (WIB)",
+        shortcut: 'Alt+D',
+        icon: CalendarDays,
+        run: () => {
+          onClose();
+          onOpenDailyNote();
+        },
+      },
+      {
+        id: 'neural-map',
+        label: 'Open Neural Knowledge Map',
+        shortcut: 'Ctrl+Shift+G',
+        icon: Brain,
+        run: () => {
+          onClose();
+          onOpenNeuralMap();
+        },
+      },
+      {
+        id: 'setup-para',
+        label: 'Setup PARA Folders (Projects / Areas / Resources / Archives)',
+        shortcut: '',
+        icon: FolderKanban,
+        run: () => {
+          onClose();
+          onSetupParaFolders();
+        },
+      },
+      {
         id: 'new-note',
         label: 'Create New Note',
         shortcut: 'Alt+N',
@@ -186,7 +225,17 @@ export function CommandPaletteModal({
         },
       },
     ],
-    [onClose, onCreateNote, onExportZip, onRequestLockWipe, onToggleRawMode, onToggleSidebar],
+    [
+      onClose,
+      onCreateNote,
+      onExportZip,
+      onOpenDailyNote,
+      onOpenNeuralMap,
+      onRequestLockWipe,
+      onSetupParaFolders,
+      onToggleRawMode,
+      onToggleSidebar,
+    ],
   );
 
   const totalItems = query.trim() ? results.length : quickActions.length;

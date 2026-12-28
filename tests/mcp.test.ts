@@ -485,7 +485,13 @@ describe('MyNotes Streamable HTTP MCP Server (/mcp)', () => {
     expect(names).toContain('delete_note');
     expect(names).toContain('list_folders');
     expect(names).toContain('create_folder');
-    expect(names.length).toBe(13);
+    expect(names).toContain('get_daily_note');
+    expect(names).toContain('append_daily_note');
+    expect(names).toContain('get_recent_daily_notes');
+    expect(names).toContain('get_note_links');
+    expect(names).toContain('get_knowledge_graph');
+    expect(names).toContain('find_orphan_notes');
+    expect(names.length).toBe(19);
 
     const getRes = await app.request(
       '/mcp',

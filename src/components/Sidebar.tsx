@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Archive,
+  Brain,
+  CalendarDays,
   ChevronDown,
   ChevronRight,
   Cloud,
@@ -73,6 +75,8 @@ interface SidebarProps {
   onRestoreNote: (noteId: string) => void;
   onTogglePin: (noteId: string) => void;
   onOpenCommandPalette: () => void;
+  onOpenDailyNote: () => void;
+  onOpenNeuralMap: () => void;
   onImportMarkdownFiles: (files: File[], folderId?: string | null) => void;
   onExportZip: () => void;
   onManualSync: () => void;
@@ -99,6 +103,8 @@ export function Sidebar({
   onRestoreNote,
   onTogglePin,
   onOpenCommandPalette,
+  onOpenDailyNote,
+  onOpenNeuralMap,
   onImportMarkdownFiles,
   onExportZip,
   onManualSync,
@@ -763,6 +769,26 @@ export function Sidebar({
             ⌘K
           </kbd>
         </button>
+        <div className="mt-2 grid grid-cols-2 gap-1.5">
+          <button
+            type="button"
+            onClick={onOpenDailyNote}
+            title="Buka atau buat Daily Note hari ini WIB (Alt+D)"
+            className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-base)] px-2 py-1.5 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:border-cyan-500/45 hover:bg-cyan-500/10 hover:text-cyan-600 dark:hover:text-cyan-300"
+          >
+            <CalendarDays className="h-3.5 w-3.5 text-cyan-500" />
+            <span>Daily Note</span>
+          </button>
+          <button
+            type="button"
+            onClick={onOpenNeuralMap}
+            title="Buka Neural Knowledge Map (Ctrl+Shift+G)"
+            className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-base)] px-2 py-1.5 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:border-indigo-500/45 hover:bg-indigo-500/10 hover:text-indigo-600 dark:hover:text-indigo-300"
+          >
+            <Brain className="h-3.5 w-3.5 text-indigo-500" />
+            <span>Neural Map</span>
+          </button>
+        </div>
       </div>
 
       {/* Navigation + Folders + Note List */}

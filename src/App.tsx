@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import {
   AlertTriangle,
+  Brain,
   Download,
   FilePlus2,
   Folder as FolderIcon,
@@ -12,8 +13,20 @@ import {
   RotateCcw,
   Trash2,
 } from 'lucide-react';
-import type { NoteRevisionRecord } from '@shared/types';
+import type {
+  KnowledgeGraphResponse,
+  NoteLinksResponse,
+  NoteRevisionRecord,
+} from '@shared/types';
+import {
+  buildDailyNoteTemplate,
+  DAILY_NOTES_FOLDER_NAME,
+  formatWibDate,
+  PARA_FOLDER_NAMES,
+  resolveWikiLinkTarget,
+} from '@shared/wikilinks';
 import { db, type LocalFolder, type LocalNote } from '@/db/dexie';
+import { apiClient } from '@/sync/apiClient';
 import { syncEngine, type SyncStateSnapshot } from '@/sync/syncEngine';
 import { NoteEditor } from '@/editor/NoteEditor';
 import { parseMarkdownToTiptapHtml } from '@/editor/markdownSerializer';
@@ -22,11 +35,14 @@ import { CommandPaletteModal } from '@/components/CommandPaletteModal';
 import { RevisionHistoryModal } from '@/components/RevisionHistoryModal';
 import { ConflictModal } from '@/components/ConflictModal';
 import { LockWipeModal } from '@/components/LockWipeModal';
+import { RightInspectorPanel } from '@/components/RightInspectorPanel';
+import { FullNeuralMapModal } from '@/components/FullNeuralMapModal';
 import {
   buildFolderSelectOptions,
   getDescendantFolderIds,
   wouldCreateFolderCycle,
 } from '@/utils/folderTree';
+import { buildHybridKnowledgeGraph, buildLocalFolderPathMap } from '@/utils/localGraph';
 
 const THEME_STORAGE_KEY = 'mynotes-theme-pref';
 
@@ -49,6 +65,13 @@ export function App() {
   const [sidebarOpen, setSidebarOpen] = useState(() =>
     typeof window !== 'undefined' ? window.innerWidth >= 768 : true,
   );
+  const [inspectorOpen, setInspectorOpen] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 1280 : false,
+  );
+  const [neuralMapOpen, setNeuralMapOpen] = useState(false);
+  const [serverGraph, setServerGraph] = useState<KnowledgeGraphResponse | null>(null);
+  const [noteLinks, setNoteLinks] = useState<NoteLinksResponse | null>(null);
+  const scrollToHeadingRef = useRef<((headingIndex: number) => void) | null>(null);
   const [filter, setFilter] = useState<SidebarFilter>({ kind: 'all' });
   const [activeNoteId, setActiveNoteId] = useState<string | null>(null);
   const [contentLoadFailedId, setContentLoadFailedId] = useState<string | null>(null);
@@ -488,24 +511,291 @@ export function App() {
     [showToast],
   );
 
-  // Global keyboard shortcuts (PRD §3.5 & §8): Ctrl+K / Cmd+K, Ctrl+\ / Cmd+\, Alt+N
+  const folderPaths = useMemo(() => buildLocalFolderPathMap(folders), [folders]);
+
+  const hybridGraph = useMemo(
+    () => buildHybridKnowledgeGraph(notes, folderPaths, serverGraph),
+    [notes, folderPaths, serverGraph],
+  );
+
+  const activeNoteLinkCount = useMemo(() => {
+    if (!activeNoteId) return 0;
+    const node = hybridGraph.nodes.find((n) => n.id === activeNoteId);
+    return node?.link_count ?? 0;
+  }, [activeNoteId, hybridGraph.nodes]);
+
+  // Refresh server-indexed knowledge graph so lazy-loaded notes have full edges on fresh devices
+  const refreshServerGraph = useCallback(async () => {
+    if (!navigator.onLine || syncState.status === 'session_expired') return;
+    try {
+      const g = await apiClient.getKnowledgeGraph();
+      setServerGraph(g);
+    } catch {
+      // Hybrid local graph still works offline seamlessly
+    }
+  }, [syncState.status]);
+
+  useEffect(() => {
+    if (syncState.hydrated && syncState.status !== 'offline' && syncState.status !== 'session_expired') {
+      void refreshServerGraph();
+    }
+  }, [syncState.hydrated, syncState.lastSyncedAt, syncState.status, refreshServerGraph]);
+
+  // Fetch backlinks + unlinked mentions for the active note when inspector is open
+  const refreshActiveNoteLinks = useCallback(async () => {
+    if (!activeNoteId || !navigator.onLine || syncState.status === 'session_expired') {
+      setNoteLinks(null);
+      return;
+    }
+    try {
+      const report = await apiClient.getNoteLinks(activeNoteId);
+      setNoteLinks(report);
+    } catch {
+      setNoteLinks(null);
+    }
+  }, [activeNoteId, syncState.status]);
+
+  useEffect(() => {
+    if (inspectorOpen && activeNoteId) {
+      void refreshActiveNoteLinks();
+    }
+  }, [inspectorOpen, activeNoteId, syncState.lastSyncedAt, refreshActiveNoteLinks]);
+
+  const handleCreateNoteWithTitle = useCallback(
+    async (rawTitle: string, targetFolderId?: string | null) => {
+      const cleanTitle = rawTitle.trim().slice(0, 300) || 'Untitled';
+      const now = Date.now();
+      const id = crypto.randomUUID();
+      const resolvedFolderId =
+        targetFolderId !== undefined ? targetFolderId : activeNote?.folder_id ?? null;
+      const newNote: LocalNote = {
+        id,
+        folder_id: resolvedFolderId,
+        title: cleanTitle,
+        content_json: JSON.stringify({
+          type: 'doc',
+          content: [{ type: 'heading', attrs: { level: 1 }, content: [{ type: 'text', text: cleanTitle }] }, { type: 'paragraph' }],
+        }),
+        content_md: `# ${cleanTitle}\n\n`,
+        tags: [],
+        is_pinned: false,
+        version: 1,
+        sync_seq: 0,
+        created_at: now,
+        updated_at: now,
+        deleted_at: null,
+        is_content_loaded: true,
+      };
+      await syncEngine.saveNoteLocal(newNote, 'create');
+      if (filter.kind === 'trash') {
+        setFilter({ kind: 'all' });
+      }
+      setActiveNoteId(id);
+      showToast(`Catatan baru dibuat: ${cleanTitle}`);
+      return id;
+    },
+    [activeNote?.folder_id, filter.kind, showToast],
+  );
+
+  const handleOpenWikiLink = useCallback(
+    async (target: string, noteId: string | null) => {
+      const activeList = notes.filter((n) => n.deleted_at === null);
+      if (noteId) {
+        const direct = activeList.find((n) => n.id === noteId);
+        if (direct) {
+          handleSelectNote(direct.id);
+          return;
+        }
+      }
+
+      const candidates = activeList.map((n) => ({
+        id: n.id,
+        title: n.title,
+        folder_id: n.folder_id,
+        folder_path: n.folder_id ? folderPaths.get(n.folder_id) ?? '' : '',
+      }));
+      const matched = resolveWikiLinkTarget(target, candidates, activeNote?.folder_id ?? null);
+      if (matched) {
+        handleSelectNote(matched.id);
+        return;
+      }
+
+      // Unresolved ghost link -> create note automatically
+      const cleanName = target.includes('/') ? target.split('/').pop()?.trim() || target : target;
+      await handleCreateNoteWithTitle(cleanName);
+    },
+    [activeNote?.folder_id, folderPaths, handleCreateNoteWithTitle, handleSelectNote, notes],
+  );
+
+  const handleLinkUnlinkedMention = useCallback(
+    async (sourceNoteId: string, targetTitle: string) => {
+      const loaded = await syncEngine.ensureNoteContentLoaded(sourceNoteId);
+      if (!loaded || !targetTitle.trim()) return;
+
+      const escaped = targetTitle.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const regex = new RegExp(`(?<![A-Za-z0-9_\\[])${escaped}(?![A-Za-z0-9_\\]])`, 'i');
+      if (!regex.test(loaded.content_md)) {
+        showToast('Penyebutan tidak lagi ditemukan di catatan tersebut.');
+        return;
+      }
+
+      const nextMd = loaded.content_md.replace(regex, `[[${targetTitle.trim()}]]`);
+      const updated: LocalNote = {
+        ...loaded,
+        content_md: nextMd,
+        content_json: '{}', // Re-parse fresh Markdown with wikilink chip on open
+        updated_at: Date.now(),
+        is_content_loaded: true,
+      };
+      await syncEngine.saveNoteLocal(updated, 'update');
+      showToast(`Ditautkan ke [[${targetTitle.trim()}]]`);
+      setTimeout(() => {
+        void refreshActiveNoteLinks();
+        void refreshServerGraph();
+      }, 600);
+    },
+    [refreshActiveNoteLinks, refreshServerGraph, showToast],
+  );
+
+  const handleOpenDailyNote = useCallback(async () => {
+    const todayWib = formatWibDate();
+    // Check if today's daily note already exists locally first for instant open
+    const existingLocal = notes.find(
+      (n) => n.deleted_at === null && n.title.trim() === todayWib,
+    );
+    if (existingLocal) {
+      handleSelectNote(existingLocal.id);
+      if (filter.kind === 'trash') setFilter({ kind: 'all' });
+      return;
+    }
+
+    if (navigator.onLine && syncState.status !== 'session_expired') {
+      try {
+        const res = await apiClient.openOrCreateDailyNote(todayWib);
+        // Sync folders if Daily Notes folder was freshly created
+        await syncEngine.pullDelta();
+        await db.notes.put({
+          ...res.note,
+          is_content_loaded: true,
+        });
+        if (filter.kind === 'trash') setFilter({ kind: 'all' });
+        setActiveNoteId(res.note.id);
+        showToast(res.created ? `Daily Note ${res.date} dibuat` : `Membuka Daily Note ${res.date}`);
+        void refreshServerGraph();
+        return;
+      } catch {
+        // Fall through to offline local-first creation
+      }
+    }
+
+    // Offline fallback: create Daily Notes folder & today's note locally
+    let dailyFolder = folders.find(
+      (f) =>
+        f.deleted_at === null &&
+        f.name.trim().toLowerCase() === DAILY_NOTES_FOLDER_NAME.toLowerCase(),
+    );
+    const now = Date.now();
+    if (!dailyFolder) {
+      dailyFolder = {
+        id: crypto.randomUUID(),
+        name: DAILY_NOTES_FOLDER_NAME,
+        parent_id: null,
+        sort_order: 4,
+        sync_seq: 0,
+        created_at: now,
+        updated_at: now,
+        deleted_at: null,
+      };
+      await syncEngine.saveFolderLocal(dailyFolder, 'create');
+    }
+
+    const md = buildDailyNoteTemplate(todayWib);
+    const id = crypto.randomUUID();
+    const dailyNote: LocalNote = {
+      id,
+      folder_id: dailyFolder.id,
+      title: todayWib,
+      content_json: '{}',
+      content_md: md,
+      tags: ['daily-note'],
+      is_pinned: false,
+      version: 1,
+      sync_seq: 0,
+      created_at: now,
+      updated_at: now,
+      deleted_at: null,
+      is_content_loaded: true,
+    };
+    await syncEngine.saveNoteLocal(dailyNote, 'create');
+    if (filter.kind === 'trash') setFilter({ kind: 'all' });
+    setActiveNoteId(id);
+    showToast(`Daily Note ${todayWib} dibuat (offline)`);
+  }, [filter.kind, folders, handleSelectNote, notes, refreshServerGraph, showToast, syncState.status]);
+
+  const handleSetupParaFolders = useCallback(async () => {
+    if (navigator.onLine && syncState.status !== 'session_expired') {
+      try {
+        const res = await apiClient.scaffoldParaFolders();
+        if (res.folders.length > 0) {
+          await db.folders.bulkPut(res.folders);
+        }
+        showToast('Struktur folder PARA + Daily Notes siap!');
+        void refreshServerGraph();
+        return;
+      } catch {
+        // Fall through to offline creation
+      }
+    }
+
+    const now = Date.now();
+    for (let i = 0; i < PARA_FOLDER_NAMES.length; i++) {
+      const name = PARA_FOLDER_NAMES[i];
+      const exists = folders.some(
+        (f) => f.deleted_at === null && f.name.trim().toLowerCase() === name.toLowerCase(),
+      );
+      if (!exists) {
+        await syncEngine.saveFolderLocal(
+          {
+            id: crypto.randomUUID(),
+            name,
+            parent_id: null,
+            sort_order: i,
+            sync_seq: 0,
+            created_at: now,
+            updated_at: now,
+            deleted_at: null,
+          },
+          'create',
+        );
+      }
+    }
+    showToast('Struktur folder PARA + Daily Notes siap!');
+  }, [folders, refreshServerGraph, showToast, syncState.status]);
+
+  // Global keyboard shortcuts: Ctrl+K, Ctrl+\, Alt+N, Alt+D (Daily Note), Ctrl+Shift+G (Neural Map)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const mod = e.metaKey || e.ctrlKey;
       if (mod && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         setCommandPaletteOpen((prev) => !prev);
+      } else if (mod && e.shiftKey && e.key.toLowerCase() === 'g') {
+        e.preventDefault();
+        setNeuralMapOpen((prev) => !prev);
       } else if (mod && e.key === '\\') {
         e.preventDefault();
         setSidebarOpen((prev) => !prev);
       } else if (e.altKey && e.key.toLowerCase() === 'n') {
         e.preventDefault();
         void handleCreateNote();
+      } else if (e.altKey && e.key.toLowerCase() === 'd') {
+        e.preventDefault();
+        void handleOpenDailyNote();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleCreateNote]);
+  }, [handleCreateNote, handleOpenDailyNote]);
 
   const folderSelectOptions = useMemo(() => buildFolderSelectOptions(folders), [folders]);
 
@@ -601,6 +891,8 @@ export function App() {
                 onRestoreNote={handleRestoreNote}
                 onTogglePin={handleTogglePin}
                 onOpenCommandPalette={() => setCommandPaletteOpen(true)}
+                onOpenDailyNote={() => void handleOpenDailyNote()}
+                onOpenNeuralMap={() => setNeuralMapOpen(true)}
                 onImportMarkdownFiles={handleImportMarkdownFiles}
                 onExportZip={handleExportZip}
                 onManualSync={() => void syncEngine.syncNow()}
@@ -650,53 +942,78 @@ export function App() {
               )}
             </div>
 
-            {activeNote && (
-              <div className="flex items-center gap-1">
-                <button
-                  type="button"
-                  onClick={() => void handleTogglePin(activeNote.id)}
-                  title={activeNote.is_pinned ? 'Unpin note' : 'Pin note'}
-                  aria-label={activeNote.is_pinned ? 'Unpin note' : 'Pin note'}
-                  className={`rounded-lg p-1.5 transition-colors ${
-                    activeNote.is_pinned
-                      ? 'bg-[var(--accent)]/12 text-[var(--accent)]'
-                      : 'text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]'
-                  }`}
-                >
-                  <Pin className="h-4 w-4" />
-                </button>
+            <div className="flex items-center gap-1">
+              {activeNote && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => void handleTogglePin(activeNote.id)}
+                    title={activeNote.is_pinned ? 'Unpin note' : 'Pin note'}
+                    aria-label={activeNote.is_pinned ? 'Unpin note' : 'Pin note'}
+                    className={`rounded-lg p-1.5 transition-colors ${
+                      activeNote.is_pinned
+                        ? 'bg-[var(--accent)]/12 text-[var(--accent)]'
+                        : 'text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]'
+                    }`}
+                  >
+                    <Pin className="h-4 w-4" />
+                  </button>
 
-                <button
-                  type="button"
-                  onClick={() => setRevisionsOpen(true)}
-                  title="Revision history (last 10 snapshots)"
-                  className="inline-flex items-center gap-1 rounded-lg px-2 py-1.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]"
-                >
-                  <History className="h-4 w-4" />
-                  <span className="hidden sm:inline">History</span>
-                </button>
+                  <button
+                    type="button"
+                    onClick={() => setRevisionsOpen(true)}
+                    title="Revision history (last 10 snapshots)"
+                    className="inline-flex items-center gap-1 rounded-lg px-2 py-1.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]"
+                  >
+                    <History className="h-4 w-4" />
+                    <span className="hidden sm:inline">History</span>
+                  </button>
 
-                <button
-                  type="button"
-                  onClick={() => void handleExportSingleMarkdown(activeNote)}
-                  title="Export note as .md"
-                  className="inline-flex items-center gap-1 rounded-lg px-2 py-1.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]"
-                >
-                  <Download className="h-4 w-4" />
-                  <span className="hidden sm:inline">Export .md</span>
-                </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleExportSingleMarkdown(activeNote)}
+                    title="Export note as .md"
+                    className="inline-flex items-center gap-1 rounded-lg px-2 py-1.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]"
+                  >
+                    <Download className="h-4 w-4" />
+                    <span className="hidden sm:inline">Export .md</span>
+                  </button>
 
-                <button
-                  type="button"
-                  onClick={() => void handleDeleteNote(activeNote.id, activeNote.deleted_at !== null)}
-                  title={activeNote.deleted_at ? 'Delete permanently' : 'Move to Trash'}
-                  aria-label="Delete note"
-                  className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-red-500/10 hover:text-red-500"
-                >
-                  <Trash2 className="h-4 w-4" />
-                </button>
-              </div>
-            )}
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void handleDeleteNote(activeNote.id, activeNote.deleted_at !== null)
+                    }
+                    title={activeNote.deleted_at ? 'Delete permanently' : 'Move to Trash'}
+                    aria-label="Delete note"
+                    className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-red-500/10 hover:text-red-500"
+                  >
+                    <Trash2 className="h-4 w-4" />
+                  </button>
+                </>
+              )}
+
+              <button
+                type="button"
+                onClick={() => setInspectorOpen((prev) => !prev)}
+                title="Toggle Second Brain Inspector (Neuron, Backlinks, Outline)"
+                aria-label="Toggle Second Brain Inspector"
+                aria-expanded={inspectorOpen}
+                className={`inline-flex items-center gap-1 rounded-lg px-2 py-1.5 text-xs font-medium transition-colors ${
+                  inspectorOpen
+                    ? 'bg-indigo-500/15 text-indigo-500 dark:text-indigo-300'
+                    : 'text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                <Brain className="h-4 w-4" />
+                <span className="hidden sm:inline">Neuron</span>
+                {activeNoteLinkCount > 0 && (
+                  <span className="rounded-full bg-indigo-500/20 px-1.5 text-[10px] font-semibold text-indigo-500 dark:text-indigo-300">
+                    {activeNoteLinkCount}
+                  </span>
+                )}
+              </button>
+            </div>
           </header>
 
           {activeNote && activeNote.deleted_at !== null && (
@@ -736,6 +1053,10 @@ export function App() {
                 rawMode={rawMode}
                 contentLoadFailed={contentLoadFailedId === activeNote.id}
                 isOffline={syncState.status === 'offline'}
+                allNotes={notes}
+                folderPaths={folderPaths}
+                onOpenWikiLink={(target, noteId) => void handleOpenWikiLink(target, noteId)}
+                scrollToHeadingRef={scrollToHeadingRef}
                 onRetryLoadContent={() => void loadActiveNoteContent(activeNote.id)}
                 onToggleRawMode={() => setRawMode((prev) => !prev)}
                 onChangeNote={(noteId, patch) => void handleNoteChange(noteId, patch)}
@@ -761,10 +1082,11 @@ export function App() {
                 <FilePlus2 className="h-6 w-6" />
               </div>
               <h1 className="font-display text-xl font-bold tracking-tight text-[var(--text-primary)]">
-                Your Personal Local-First Workspace
+                Your Personal Second Brain Workspace
               </h1>
               <p className="mt-2 max-w-md text-sm leading-relaxed text-[var(--text-secondary)]">
-                Zero-latency typing stored in IndexedDB, synced monotonically to Cloudflare D1, with Shiki code blocks and 60 FPS Excel tables.
+                Zero-latency typing stored in IndexedDB, synced monotonically to Cloudflare D1, with
+                [[Wikilinks]], Neural Knowledge Graph, PARA Daily Notes, and MCP AI integration.
               </p>
               <div className="mt-6 flex flex-wrap items-center justify-center gap-2.5">
                 <button
@@ -777,23 +1099,63 @@ export function App() {
                 </button>
                 <button
                   type="button"
-                  onClick={() => setCommandPaletteOpen(true)}
+                  onClick={() => void handleOpenDailyNote()}
                   className="inline-flex items-center gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-elevated)] px-4 py-2.5 text-sm font-medium text-[var(--text-primary)] hover:bg-[var(--surface-hover)]"
                 >
-                  Open Search (⌘K)
+                  Open Daily Note (Alt+D)
                 </button>
               </div>
             </div>
           )}
         </main>
+
+        {/* Right Inspector Panel: Local Neuron Graph, Backlinks & Outline */}
+        {inspectorOpen && (
+          <>
+            <div
+              aria-hidden="true"
+              onClick={() => setInspectorOpen(false)}
+              className="fixed inset-0 z-30 bg-black/40 backdrop-blur-[1px] xl:hidden"
+            />
+            <div className="fixed inset-y-0 right-0 z-40 flex h-full xl:static xl:z-auto">
+              <RightInspectorPanel
+                open={inspectorOpen}
+                activeNote={activeNote}
+                graph={hybridGraph}
+                noteLinks={noteLinks}
+                folderPaths={folderPaths}
+                onClose={() => setInspectorOpen(false)}
+                onSelectNote={handleSelectNote}
+                onCreateGhostNote={(title) => void handleCreateNoteWithTitle(title)}
+                onLinkUnlinkedMention={(sourceId, targetTitle) =>
+                  void handleLinkUnlinkedMention(sourceId, targetTitle)
+                }
+                onJumpToHeading={(idx) => scrollToHeadingRef.current?.(idx)}
+                onOpenFullNeuralMap={() => setNeuralMapOpen(true)}
+              />
+            </div>
+          </>
+        )}
       </div>
 
       {/* Modals (Native <dialog>) */}
+      <FullNeuralMapModal
+        open={neuralMapOpen}
+        graph={hybridGraph}
+        activeNoteId={activeNoteId}
+        onClose={() => setNeuralMapOpen(false)}
+        onSelectNote={handleSelectNote}
+        onCreateGhostNote={(title) => void handleCreateNoteWithTitle(title)}
+      />
+
       <CommandPaletteModal
         open={commandPaletteOpen}
         onClose={() => setCommandPaletteOpen(false)}
         onSelectNote={handleSelectNote}
         onCreateNote={() => void handleCreateNote()}
+        onOpenDailyNote={() => void handleOpenDailyNote()}
+        onOpenNeuralMap={() => setNeuralMapOpen(true)}
+        onSetupParaFolders={() => void handleSetupParaFolders()}
         onToggleSidebar={() => setSidebarOpen((prev) => !prev)}
         onToggleRawMode={() => setRawMode((prev) => !prev)}
         onExportZip={() => void handleExportZip()}

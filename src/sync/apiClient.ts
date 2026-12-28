@@ -4,6 +4,8 @@ import type {
   ConflictErrorPayload,
   ExportBatchResponse,
   FolderRecord,
+  KnowledgeGraphResponse,
+  NoteLinksResponse,
   NoteRecord,
   NoteRevisionRecord,
   SearchResultItem,
@@ -298,5 +300,33 @@ export const apiClient = {
     return apiFetch<ExportBatchResponse>(
       `/api/export/batch?cursor=${encodeURIComponent(String(cursor))}&limit=${limit}`,
     );
+  },
+
+  getKnowledgeGraph(focusNoteId?: string, depth = 1): Promise<KnowledgeGraphResponse> {
+    const params = new URLSearchParams();
+    if (focusNoteId) params.set('focus', focusNoteId);
+    if (focusNoteId && depth) params.set('depth', String(depth));
+    const qs = params.toString();
+    return apiFetch<KnowledgeGraphResponse>(`/api/graph${qs ? `?${qs}` : ''}`);
+  },
+
+  getNoteLinks(noteId: string): Promise<NoteLinksResponse> {
+    return apiFetch<NoteLinksResponse>(`/api/notes/${encodeURIComponent(noteId)}/links`);
+  },
+
+  openOrCreateDailyNote(
+    date?: string,
+  ): Promise<{ note: NoteRecord; created: boolean; date: string; folder_id: string | null }> {
+    return apiFetch('/api/daily-note', {
+      method: 'POST',
+      body: JSON.stringify(date ? { date } : {}),
+    });
+  },
+
+  scaffoldParaFolders(): Promise<{ folders: FolderRecord[] }> {
+    return apiFetch<{ folders: FolderRecord[] }>('/api/para/scaffold', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
   },
 };

@@ -1,6 +1,19 @@
 import type { Context } from 'hono';
+import {
+  formatWibDate,
+  formatWibTime,
+  insertIntoDailyNoteSection,
+} from '../../shared/wikilinks';
 import type { AuthVariables, Env } from '../types';
 import { sanitizeFts5Query } from '../utils/ftsSanitizer';
+import {
+  buildKnowledgeGraph,
+  clearNoteLinksForNote,
+  findOrCreateDailyNote,
+  getNoteLinksReport,
+  propagateNoteRenameLinks,
+  syncNoteLinksForNote,
+} from '../utils/noteLinks';
 import { MAX_REVISIONS_PER_NOTE, shouldCreateRevision } from '../utils/revisions';
 
 const SUPPORTED_PROTOCOL_VERSIONS = new Set(['2025-06-18', '2025-03-26', '2024-11-05']);
@@ -421,6 +434,120 @@ export const MCP_TOOLS = [
       additionalProperties: false,
     },
   },
+  {
+    name: 'get_daily_note',
+    description:
+      'Open or auto-create a Daily Note (YYYY-MM-DD in Asia/Jakarta WIB timezone) inside the "Daily Notes" folder using the PARA daily template.',
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        date: {
+          type: 'string',
+          description: 'Optional YYYY-MM-DD date string. Defaults to today in WIB (Asia/Jakarta).',
+        },
+        auto_create: {
+          type: 'boolean',
+          description: 'If true (default), creates the daily note with the PARA template if it does not exist yet.',
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'append_daily_note',
+    description:
+      'Idempotently append a timestamped WIB entry (e.g. "- **21:15** ...") into today\'s (or a specified date\'s) Daily Note under a PARA section. Automatically creates the Daily Note if missing. Supports [[Wikilinks]] to connect related notes.',
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
+    inputSchema: {
+      type: 'object',
+      required: ['entry'],
+      properties: {
+        entry: {
+          type: 'string',
+          description:
+            'Markdown text to log in the Daily Note. You may include [[Note Title]] wikilinks to link relevant project or topic notes.',
+        },
+        section: {
+          type: 'string',
+          description:
+            'Target section heading (e.g. "Fokus Hari Ini", "Log Proyek & Tugas", "Inbox / Ide Cepat", "Refleksi Singkat"). Defaults to "Inbox / Ide Cepat".',
+        },
+        date: {
+          type: 'string',
+          description: 'Optional YYYY-MM-DD date. Defaults to today in WIB (Asia/Jakarta).',
+        },
+        include_timestamp: {
+          type: 'boolean',
+          description: 'Prefix the bullet with current WIB time (HH:MM). Defaults to true.',
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'get_recent_daily_notes',
+    description:
+      'Fetch the most recent Daily Notes (default last 7 days) for PARA Weekly Reviews, progress summaries, and trend analysis.',
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        days: {
+          type: 'number',
+          description: 'Number of recent daily notes to fetch (1-30, default 7).',
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'get_note_links',
+    description:
+      'Inspect a note\'s Second Brain connections: incoming Backlinks (notes linking to it), Outgoing [[wikilinks]] (resolved and ghost), and Unlinked Mentions.',
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+    inputSchema: {
+      type: 'object',
+      required: ['note_id'],
+      properties: {
+        note_id: { type: 'string', description: 'UUID of the note to inspect' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'get_knowledge_graph',
+    description:
+      'Retrieve the Second Brain Knowledge Graph (nodes with PARA category, excerpts, link counts, wikilink edges, ghost links, and stats). Pass focus_note_id + depth to traverse a local N-hop neighborhood around a project or topic.',
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        focus_note_id: {
+          type: 'string',
+          description: 'Optional note UUID to return only its local N-hop neighborhood',
+        },
+        depth: {
+          type: 'number',
+          description: 'Neighborhood hop depth when focus_note_id is provided (1-3, default 1)',
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'find_orphan_notes',
+    description:
+      'Find active notes that have zero incoming and zero outgoing [[wikilinks]] so you can suggest links or organize them into PARA folders.',
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        limit: { type: 'number', description: 'Maximum orphan notes to return (default 30)' },
+      },
+      additionalProperties: false,
+    },
+  },
 ] as const;
 
 interface McpToolResult {
@@ -645,6 +772,15 @@ async function callMcpTool(
       ]);
 
       const created = insertedRes.results?.[0] as unknown as RawNoteRow;
+      if (created) {
+        await syncNoteLinksForNote(
+          db,
+          created.id,
+          created.title,
+          created.content_md,
+          created.folder_id,
+        );
+      }
       return toolOk({
         created: true,
         note: {
@@ -719,9 +855,37 @@ async function callMcpTool(
         .bind(noteId)
         .first<{ title: string; content_md: string; created_at: number }>();
 
+      const needsPreEditSafetySnapshot =
+        contentMdProvided &&
+        existing.content_md !== nextContentMd &&
+        (!lastRevision || lastRevision.content_md !== existing.content_md);
       const createSnapshot = shouldCreateRevision(lastRevision, nextContentMd, nextTitle, now);
 
-      const statements: D1PreparedStatement[] = [
+      const statements: D1PreparedStatement[] = [];
+
+      // Guardrail: save a pre-edit revision snapshot before an AI agent modifies content
+      // so the user can always roll back via Version History.
+      if (needsPreEditSafetySnapshot) {
+        const preRevId = crypto.randomUUID();
+        statements.push(
+          db
+            .prepare(
+              `INSERT INTO note_revisions (id, note_id, title, content_json, content_md, version, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?)`,
+            )
+            .bind(
+              preRevId,
+              noteId,
+              existing.title,
+              existing.content_json,
+              existing.content_md,
+              existing.version,
+              now - 1,
+            ),
+        );
+      }
+
+      statements.push(
         db.prepare('UPDATE sync_counter SET current_seq = current_seq + 1 WHERE id = 1'),
         db
           .prepare(
@@ -743,17 +907,21 @@ async function callMcpTool(
             now,
             noteId,
           ),
-      ];
+      );
 
-      if (createSnapshot) {
-        const revId = crypto.randomUUID();
+      if (createSnapshot || needsPreEditSafetySnapshot) {
+        if (createSnapshot) {
+          const revId = crypto.randomUUID();
+          statements.push(
+            db
+              .prepare(
+                `INSERT INTO note_revisions (id, note_id, title, content_json, content_md, version, created_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?)`,
+              )
+              .bind(revId, noteId, nextTitle, nextContentJson, nextContentMd, nextVersion, now),
+          );
+        }
         statements.push(
-          db
-            .prepare(
-              `INSERT INTO note_revisions (id, note_id, title, content_json, content_md, version, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?)`,
-            )
-            .bind(revId, noteId, nextTitle, nextContentJson, nextContentMd, nextVersion, now),
           db
             .prepare(
               `DELETE FROM note_revisions
@@ -770,8 +938,28 @@ async function callMcpTool(
       const results = await db.batch(statements);
       const updated = results[results.length - 1].results?.[0] as unknown as RawNoteRow;
 
+      let updatedReferencingNotes = 0;
+      if (updated) {
+        await syncNoteLinksForNote(
+          db,
+          updated.id,
+          updated.title,
+          updated.content_md,
+          updated.folder_id,
+        );
+        if (existing.title.trim().toLowerCase() !== updated.title.trim().toLowerCase()) {
+          updatedReferencingNotes = await propagateNoteRenameLinks(
+            db,
+            updated.id,
+            existing.title,
+            updated.title,
+          );
+        }
+      }
+
       return toolOk({
         updated: true,
+        updated_referencing_notes: updatedReferencingNotes,
         note: {
           id: updated.id,
           title: updated.title,
@@ -831,6 +1019,7 @@ async function callMcpTool(
         if (keys.length > 0) {
           await env.R2_BUCKET.delete(keys);
         }
+        await clearNoteLinksForNote(db, noteId);
         await db.prepare('DELETE FROM notes WHERE id = ?').bind(noteId).run();
         return toolOk({ deleted: true, permanent: true, note_id: noteId });
       }
@@ -849,6 +1038,7 @@ async function callMcpTool(
         db.prepare('SELECT * FROM notes WHERE id = ?').bind(noteId),
       ]);
 
+      await clearNoteLinksForNote(db, noteId);
       const updated = updatedRes.results?.[0] as unknown as RawNoteRow;
       return toolOk({
         deleted: true,
@@ -1096,6 +1286,140 @@ async function callMcpTool(
       });
     }
 
+    case 'get_daily_note': {
+      const dateArg = typeof args.date === 'string' ? args.date.trim() : undefined;
+      const autoCreate = args.auto_create !== false;
+      const res = await findOrCreateDailyNote(db, { dateStr: dateArg, autoCreate });
+      if (!res.note) {
+        return toolOk({
+          exists: false,
+          date: res.date,
+          folder_id: res.folderId,
+          note: null,
+        });
+      }
+      return toolOk({
+        exists: true,
+        created: res.created,
+        date: res.date,
+        note: {
+          id: res.note.id,
+          title: res.note.title,
+          folder_id: res.note.folder_id,
+          tags: parseTags(res.note.tags),
+          content_md: res.note.content_md,
+          version: res.note.version,
+          updated_at: res.note.updated_at,
+        },
+      });
+    }
+
+    case 'append_daily_note': {
+      const entry = typeof args.entry === 'string' ? args.entry.trim() : '';
+      if (!entry) return toolError('entry is required and cannot be empty');
+      if (BASE64_IMAGE_REGEX.test(entry)) {
+        return toolError('Inline base64 images are prohibited to protect D1 row limits.');
+      }
+      const dateArg = typeof args.date === 'string' ? args.date.trim() : undefined;
+      const section = typeof args.section === 'string' ? args.section.trim() : undefined;
+      const includeTimestamp = args.include_timestamp !== false;
+      const wibTime = includeTimestamp ? formatWibTime() : undefined;
+
+      const daily = await findOrCreateDailyNote(db, { dateStr: dateArg, autoCreate: true });
+      if (!daily.note) {
+        return toolError('Failed to locate or create daily note');
+      }
+
+      const nextMd = insertIntoDailyNoteSection(daily.note.content_md, entry, section, wibTime);
+      const updateRes = await callMcpTool(env, 'update_note', {
+        note_id: daily.note.id,
+        content_md: nextMd,
+      });
+      if (updateRes.isError) return updateRes;
+
+      return toolOk({
+        appended: true,
+        date: daily.date,
+        section: section || 'Inbox / Ide Cepat',
+        timestamp_wib: wibTime ?? null,
+        note_id: daily.note.id,
+        title: daily.note.title,
+      });
+    }
+
+    case 'get_recent_daily_notes': {
+      const daysRaw = typeof args.days === 'number' ? args.days : 7;
+      const days = Math.min(Math.max(Math.floor(daysRaw), 1), 30);
+
+      const dailyRows = await db
+        .prepare(
+          `SELECT id, folder_id, title, content_md, tags, version, updated_at
+           FROM notes
+           WHERE deleted_at IS NULL
+             AND title GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*'
+           ORDER BY title DESC
+           LIMIT ?`,
+        )
+        .bind(days)
+        .all<RawNoteRow>();
+
+      const items = (dailyRows.results ?? []).map((n) => ({
+        id: n.id,
+        date: n.title,
+        folder_id: n.folder_id,
+        tags: parseTags(n.tags),
+        content_md: n.content_md,
+        updated_at: n.updated_at,
+      }));
+
+      return toolOk({
+        today_wib: formatWibDate(),
+        count: items.length,
+        daily_notes: items,
+      });
+    }
+
+    case 'get_note_links': {
+      const noteId = typeof args.note_id === 'string' ? args.note_id.trim() : '';
+      if (!noteId) return toolError('note_id is required');
+      const report = await getNoteLinksReport(db, noteId);
+      if (!report) return toolError(`Note not found: ${noteId}`);
+      return toolOk(report);
+    }
+
+    case 'get_knowledge_graph': {
+      const focusNoteId =
+        typeof args.focus_note_id === 'string' && args.focus_note_id.trim()
+          ? args.focus_note_id.trim()
+          : undefined;
+      const depth = typeof args.depth === 'number' ? args.depth : 1;
+      const graph = await buildKnowledgeGraph(db, { focusNoteId, depth });
+      return toolOk(graph);
+    }
+
+    case 'find_orphan_notes': {
+      const limitRaw = typeof args.limit === 'number' ? args.limit : 30;
+      const limit = Math.min(Math.max(Math.floor(limitRaw), 1), 100);
+      const graph = await buildKnowledgeGraph(db);
+      const orphans = graph.nodes
+        .filter((n) => !n.is_ghost && n.link_count === 0)
+        .slice(0, limit)
+        .map((n) => ({
+          id: n.id,
+          title: n.title,
+          folder_path: n.folder_path,
+          para_category: n.para_category,
+          tags: n.tags,
+          excerpt: n.excerpt,
+          updated_at: n.updated_at,
+        }));
+      return toolOk({
+        total_orphans: graph.stats.orphan_count,
+        returned: orphans.length,
+        orphans,
+      });
+    }
+
     default:
       return toolError(`Unknown tool: ${name}`);
   }
@@ -1247,7 +1571,7 @@ async function handleJsonRpcMessage(
               version: '1.0.0',
             },
             instructions:
-              'Personal Notes (MyNotes) MCP server. Use list_folders, list_notes, search_notes, and get_note to read notes, and create_note, update_note, append_to_note, delete_note, restore_note, or folder tools to organize and edit Markdown notes. All changes sync automatically to the web app.',
+              'Personal Notes (MyNotes) Second Brain MCP server (PARA + Obsidian-style [[Wikilinks]] + Knowledge Graph). Use list_folders, list_notes, search_notes, get_note, get_note_links, get_knowledge_graph, and find_orphan_notes to read and traverse connected notes. Use create_note, update_note, append_to_note, get_daily_note, append_daily_note, and get_recent_daily_notes to capture and organize knowledge. Actively connect related notes using [[Note Title]] or [[Note Title|Alias]] wikilinks (outside code blocks) so the Neural Knowledge Graph stays rich and accurate. All changes sync automatically to the web app with pre-edit revision snapshots for safe rollback.',
           },
         };
       }

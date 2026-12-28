@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type MutableRefObject } from 'react';
 import { EditorContent, useEditor } from '@tiptap/react';
 import StarterKit from '@tiptap/starter-kit';
 import TaskList from '@tiptap/extension-task-list';
@@ -35,12 +35,20 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import {
+  buildNoteExcerpt,
+  classifyParaCategory,
+  PARA_COLORS,
+  resolveWikiLinkTarget,
+} from '@shared/wikilinks';
 import type { LocalNote } from '@/db/dexie';
 import { ShikiCodeBlock } from '@/editor/CodeBlockNode';
 import { DataGridNode } from '@/editor/DataGridNode';
 import { ExcelAndMediaExtension } from '@/editor/ExcelAndMediaPlugin';
 import { PendingAwareImage } from '@/editor/PendingImageNode';
 import { SlashCommandOverlay } from '@/editor/SlashCommandMenu';
+import { WikiLinkNode, type WikiLinkHoverPayload } from '@/editor/WikiLinkExtension';
+import { WikiLinkSuggestionOverlay } from '@/editor/WikiLinkSuggestionOverlay';
 import {
   parseMarkdownToTiptapHtml,
   serializeTiptapToMarkdown,
@@ -54,6 +62,10 @@ interface NoteEditorProps {
   rawMode: boolean;
   contentLoadFailed?: boolean;
   isOffline?: boolean;
+  allNotes?: LocalNote[];
+  folderPaths?: Map<string, string>;
+  onOpenWikiLink?: (target: string, noteId: string | null) => void;
+  scrollToHeadingRef?: MutableRefObject<((headingIndex: number) => void) | null>;
   onRetryLoadContent?: () => void;
   onToggleRawMode: () => void;
   onChangeNote: (
@@ -105,11 +117,18 @@ function extractCurrentTableMatrix(editor: ReturnType<typeof useEditor>): {
   return null;
 }
 
+const EMPTY_FOLDER_PATHS = new Map<string, string>();
+const EMPTY_NOTES: LocalNote[] = [];
+
 export function NoteEditor({
   note,
   rawMode,
   contentLoadFailed = false,
   isOffline = false,
+  allNotes = EMPTY_NOTES,
+  folderPaths = EMPTY_FOLDER_PATHS,
+  onOpenWikiLink,
+  scrollToHeadingRef,
   onRetryLoadContent,
   onToggleRawMode,
   onChangeNote,
@@ -122,8 +141,13 @@ export function NoteEditor({
   const [manualWide, setManualWide] = useState<boolean | null>(null);
   const [hasWideContent, setHasWideContent] = useState(false);
   const [isInTable, setIsInTable] = useState(false);
+  const [hoverPreview, setHoverPreview] = useState<WikiLinkHoverPayload | null>(null);
 
   const noteIdRef = useRef<string>(note.id);
+  const noteFolderIdRef = useRef<string | null>(note.folder_id);
+  const allNotesRef = useRef<LocalNote[]>(allNotes);
+  const folderPathsRef = useRef<Map<string, string>>(folderPaths);
+  const onOpenWikiLinkRef = useRef(onOpenWikiLink);
   const onChangeNoteRef = useRef(onChangeNote);
   const onToastRef = useRef(onToast);
   const onMarkdownFileDropRef = useRef(onMarkdownFileDrop);
@@ -139,7 +163,20 @@ export function NoteEditor({
 
   useEffect(() => {
     noteIdRef.current = note.id;
-  }, [note.id]);
+    noteFolderIdRef.current = note.folder_id;
+  }, [note.id, note.folder_id]);
+
+  useEffect(() => {
+    allNotesRef.current = allNotes;
+  }, [allNotes]);
+
+  useEffect(() => {
+    folderPathsRef.current = folderPaths;
+  }, [folderPaths]);
+
+  useEffect(() => {
+    onOpenWikiLinkRef.current = onOpenWikiLink;
+  }, [onOpenWikiLink]);
 
   useEffect(() => {
     onChangeNoteRef.current = onChangeNote;
@@ -216,9 +253,28 @@ export function NoteEditor({
         },
       }),
       Placeholder.configure({
-        placeholder: 'Start writing, or type "/" for blocks, tables, and code…',
+        placeholder: 'Start writing, type "/" for blocks or "[[" to link notes…',
       }),
       Typography,
+      WikiLinkNode.configure({
+        onNavigate: (target, noteId) => {
+          onOpenWikiLinkRef.current?.(target, noteId);
+        },
+        onHover: (payload) => {
+          setHoverPreview(payload);
+        },
+        isResolved: (target, noteId) => {
+          const active = allNotesRef.current.filter((n) => n.deleted_at === null);
+          if (noteId && active.some((n) => n.id === noteId)) return true;
+          const candidates = active.map((n) => ({
+            id: n.id,
+            title: n.title,
+            folder_id: n.folder_id,
+            folder_path: n.folder_id ? folderPathsRef.current.get(n.folder_id) ?? '' : '',
+          }));
+          return Boolean(resolveWikiLinkTarget(target, candidates, noteFolderIdRef.current));
+        },
+      }),
       ExcelAndMediaExtension.configure({
         getNoteId: () => noteIdRef.current,
         onToast: (msg) => onToastRef.current(msg),
@@ -251,6 +307,22 @@ export function NoteEditor({
       setIsInTable(ed.isActive('table'));
     },
   });
+
+  // Expose smooth scroll-to-heading for the Right Inspector Outline tab
+  useEffect(() => {
+    if (!scrollToHeadingRef) return;
+    scrollToHeadingRef.current = (headingIndex: number) => {
+      if (!editor) return;
+      const headings = editor.view.dom.querySelectorAll('h1, h2, h3');
+      const targetEl = headings[headingIndex] as HTMLElement | undefined;
+      if (targetEl) {
+        targetEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+    };
+    return () => {
+      scrollToHeadingRef.current = null;
+    };
+  }, [editor, scrollToHeadingRef]);
 
   // Sync editor content only when switching notes, finishing lazy-load, or receiving genuine external updates (revision restore / cloud conflict resolution / sidebar rename)
   useEffect(() => {
@@ -829,11 +901,106 @@ export function NoteEditor({
                   editor={editor}
                   triggerImageUpload={handleTriggerImageUpload}
                 />
+                <WikiLinkSuggestionOverlay
+                  editor={editor}
+                  currentNoteId={note.id}
+                  notes={allNotes}
+                  folderPaths={folderPaths}
+                />
+                {hoverPreview && (
+                  <WikiLinkHoverCard
+                    payload={hoverPreview}
+                    allNotes={allNotes}
+                    folderPaths={folderPaths}
+                    currentFolderId={note.folder_id}
+                  />
+                )}
               </>
             )
           )}
         </div>
       </div>
+    </div>
+  );
+}
+
+function WikiLinkHoverCard({
+  payload,
+  allNotes,
+  folderPaths,
+  currentFolderId,
+}: {
+  payload: WikiLinkHoverPayload;
+  allNotes: LocalNote[];
+  folderPaths: Map<string, string>;
+  currentFolderId: string | null;
+}) {
+  const activeNotes = useMemo(() => allNotes.filter((n) => n.deleted_at === null), [allNotes]);
+  const resolved = useMemo(() => {
+    if (payload.noteId) {
+      const byId = activeNotes.find((n) => n.id === payload.noteId);
+      if (byId) return byId;
+    }
+    const candidates = activeNotes.map((n) => ({
+      ...n,
+      folder_path: n.folder_id ? folderPaths.get(n.folder_id) ?? '' : '',
+    }));
+    return resolveWikiLinkTarget(payload.target, candidates, currentFolderId);
+  }, [activeNotes, currentFolderId, folderPaths, payload.noteId, payload.target]);
+
+  const folderPath = resolved?.folder_id ? folderPaths.get(resolved.folder_id) ?? '' : '';
+  const para = classifyParaCategory(folderPath, resolved?.title ?? payload.target);
+  const color = PARA_COLORS[para];
+  const excerpt = resolved
+    ? resolved.is_content_loaded
+      ? buildNoteExcerpt(resolved.content_md, 170) || 'Catatan masih kosong.'
+      : 'Klik untuk membuka catatan ini.'
+    : 'Catatan belum dibuat — klik tautan untuk langsung membuatnya.';
+
+  const left = Math.min(Math.max(payload.rect.left, 12), window.innerWidth - 310);
+  const top =
+    payload.rect.bottom + 140 > window.innerHeight
+      ? Math.max(12, payload.rect.top - 128)
+      : payload.rect.bottom + 8;
+
+  return (
+    <div
+      style={{ left, top }}
+      className="pointer-events-none fixed z-50 w-72 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-elevated)] p-3 shadow-2xl"
+    >
+      <div className="flex items-center gap-2">
+        <span
+          className="h-2.5 w-2.5 shrink-0 rounded-full"
+          style={{
+            backgroundColor: resolved ? color.fill : 'transparent',
+            border: resolved ? 'none' : '1.5px dashed var(--text-muted)',
+            boxShadow: resolved ? `0 0 8px ${color.glow}` : 'none',
+          }}
+        />
+        <span className="truncate text-xs font-semibold text-[var(--text-primary)]">
+          {resolved?.title || payload.target}
+        </span>
+      </div>
+      {folderPath && (
+        <div className="mt-1 truncate text-[10px] font-medium text-[var(--text-muted)]">
+          {folderPath}
+        </div>
+      )}
+      <p className="mt-1.5 line-clamp-3 text-[11px] leading-relaxed text-[var(--text-secondary)]">
+        {excerpt}
+      </p>
+      {resolved && resolved.tags.length > 0 && (
+        <div className="mt-2 flex flex-wrap gap-1">
+          {resolved.tags.slice(0, 4).map((t) => (
+            <span
+              key={t}
+              className="rounded-full bg-[var(--surface-hover)] px-1.5 py-0.5 text-[9px] font-medium text-[var(--text-muted)]"
+            >
+              #{t}
+            </span>
+          ))}
+        </div>
+      )}
     </div>
   );
 }

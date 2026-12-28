@@ -100,3 +100,79 @@ export interface DataGridPayload {
   rows: string[][];
   title?: string;
 }
+
+export type ParaCategory = 'projects' | 'areas' | 'resources' | 'archives' | 'daily' | 'other';
+
+export interface NoteLinkRecord {
+  source_note_id: string;
+  target_note_id: string | null;
+  target_title: string;
+  alias: string | null;
+  context_snippet: string;
+}
+
+export interface GraphNode {
+  id: string;
+  title: string;
+  folder_id: string | null;
+  folder_path: string;
+  para_category: ParaCategory;
+  tags: string[];
+  is_ghost: boolean;
+  is_pinned: boolean;
+  updated_at: number;
+  excerpt: string;
+  link_count: number;
+}
+
+export interface GraphEdge {
+  source: string;
+  target: string;
+  type: 'wikilink' | 'folder' | 'tag';
+  label?: string;
+  context?: string;
+}
+
+export interface KnowledgeGraphResponse {
+  nodes: GraphNode[];
+  edges: GraphEdge[];
+  stats: {
+    total_notes: number;
+    total_links: number;
+    ghost_links: number;
+    orphan_count: number;
+  };
+}
+
+export interface BacklinkItem {
+  source_note_id: string;
+  source_title: string;
+  source_folder_id: string | null;
+  source_folder_path: string;
+  context_snippet: string;
+  updated_at: number;
+}
+
+export interface OutgoingLinkItem {
+  target_note_id: string | null;
+  target_title: string;
+  alias: string | null;
+  is_resolved: boolean;
+  context_snippet: string;
+}
+
+export interface UnlinkedMentionItem {
+  source_note_id: string;
+  source_title: string;
+  source_folder_id: string | null;
+  context_snippet: string;
+  updated_at: number;
+}
+
+export interface NoteLinksResponse {
+  note_id: string;
+  backlinks: BacklinkItem[];
+  outgoing: OutgoingLinkItem[];
+  unlinked_mentions: UnlinkedMentionItem[];
+}
+

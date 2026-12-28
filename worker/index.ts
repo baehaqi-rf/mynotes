@@ -28,6 +28,15 @@ import { handleMcpRequest } from './mcp/server';
 import { cfAccessAuthMiddleware } from './middleware/auth';
 import type { AuthVariables, Env } from './types';
 import { sanitizeFts5Query } from './utils/ftsSanitizer';
+import {
+  buildKnowledgeGraph,
+  clearNoteLinksForNote,
+  findOrCreateDailyNote,
+  getNoteLinksReport,
+  propagateNoteRenameLinks,
+  scaffoldParaFolders,
+  syncNoteLinksForNote,
+} from './utils/noteLinks';
 import { MAX_REVISIONS_PER_NOTE, shouldCreateRevision } from './utils/revisions';
 
 interface RawFolderRow {
@@ -562,6 +571,15 @@ export function createApp() {
     ]);
 
     const created = insertedRes.results?.[0] as unknown as RawNoteRow;
+    if (created) {
+      await syncNoteLinksForNote(
+        c.env.DB,
+        created.id,
+        created.title,
+        created.content_md,
+        created.folder_id,
+      );
+    }
     return c.json(mapNoteRow(created), 201);
   });
 
@@ -685,6 +703,18 @@ export function createApp() {
 
     const results = await c.env.DB.batch(statements);
     const updatedRow = results[results.length - 1].results?.[0] as unknown as RawNoteRow;
+    if (updatedRow) {
+      await syncNoteLinksForNote(
+        c.env.DB,
+        updatedRow.id,
+        updatedRow.title,
+        updatedRow.content_md,
+        updatedRow.folder_id,
+      );
+      if (existing.title.trim().toLowerCase() !== updatedRow.title.trim().toLowerCase()) {
+        await propagateNoteRenameLinks(c.env.DB, updatedRow.id, existing.title, updatedRow.title);
+      }
+    }
     return c.json(mapNoteRow(updatedRow));
   };
 
@@ -711,6 +741,7 @@ export function createApp() {
       if (keys.length > 0) {
         await c.env.R2_BUCKET.delete(keys);
       }
+      await clearNoteLinksForNote(c.env.DB, id);
       await c.env.DB.prepare('DELETE FROM notes WHERE id = ?').bind(id).run();
       return c.json({ deleted: true, hard: true, id });
     }
@@ -727,6 +758,7 @@ export function createApp() {
       c.env.DB.prepare('SELECT * FROM notes WHERE id = ?').bind(id),
     ]);
 
+    await clearNoteLinksForNote(c.env.DB, id);
     const updated = updatedRes.results?.[0] as unknown as RawNoteRow;
     return c.json(mapNoteRow(updated));
   });
@@ -745,6 +777,55 @@ export function createApp() {
       .all<NoteRevisionRecord>();
 
     return c.json({ revisions: res.results ?? [] });
+  });
+
+  // 8b. GET /api/notes/:id/links — Backlinks, Outgoing Links, and Unlinked Mentions
+  app.get('/api/notes/:id/links', async (c) => {
+    const id = c.req.param('id');
+    const report = await getNoteLinksReport(c.env.DB, id);
+    if (!report) {
+      return c.json({ error: 'not_found', message: 'Note not found' }, 404);
+    }
+    return c.json(report);
+  });
+
+  // 8c. GET /api/graph — Full or N-hop Local Knowledge Graph (for UI Neuron)
+  app.get('/api/graph', async (c) => {
+    const focus = c.req.query('focus')?.trim() || undefined;
+    const depthRaw = Number(c.req.query('depth') ?? '1');
+    const depth = Number.isFinite(depthRaw) ? Math.min(Math.max(Math.floor(depthRaw), 1), 3) : 1;
+    const graph = await buildKnowledgeGraph(c.env.DB, {
+      focusNoteId: focus,
+      depth,
+    });
+    return c.json(graph);
+  });
+
+  // 8d. POST /api/daily-note — Open or create today's WIB Daily Note (idempotent)
+  app.post('/api/daily-note', async (c) => {
+    let dateStr: string | undefined;
+    try {
+      const body = (await c.req.json<{ date?: string }>()) ?? {};
+      dateStr = body.date;
+    } catch {
+      // Optional empty body defaults to today in WIB
+    }
+    const result = await findOrCreateDailyNote(c.env.DB, { dateStr, autoCreate: true });
+    if (!result.note) {
+      return c.json({ error: 'internal_error', message: 'Failed to create daily note' }, 500);
+    }
+    return c.json({
+      note: mapNoteRow(result.note),
+      created: result.created,
+      date: result.date,
+      folder_id: result.folderId,
+    });
+  });
+
+  // 8e. POST /api/para/scaffold — Idempotently create PARA + Daily Notes root folders
+  app.post('/api/para/scaffold', async (c) => {
+    const folders = await scaffoldParaFolders(c.env.DB);
+    return c.json({ folders });
   });
 
   // 9. GET /api/search?q=... — Sanitized FTS5 Full-Text Search

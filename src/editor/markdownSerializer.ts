@@ -1,6 +1,7 @@
 import type { JSONContent } from '@tiptap/core';
 import { marked } from 'marked';
 import DOMPurify from 'dompurify';
+import { convertWikilinksToHtmlSpans } from '@shared/wikilinks';
 
 /**
  * Computes the minimal safe backtick fence length for a code block (PRD §3.1):
@@ -101,6 +102,12 @@ function serializeInline(nodes?: JSONContent[]): string {
     .map((child) => {
       if (child.type === 'text') return serializeMarks(child);
       if (child.type === 'hardBreak') return '  \n';
+      if (child.type === 'wikiLink') {
+        const target = String(child.attrs?.target ?? '').trim();
+        const alias = typeof child.attrs?.alias === 'string' ? child.attrs.alias.trim() : '';
+        if (!target) return '';
+        return alias && alias !== target ? `[[${target}|${alias}]]` : `[[${target}]]`;
+      }
       if (child.type === 'image') {
         const alt = String(child.attrs?.alt ?? '');
         const src = String(child.attrs?.src ?? '');
@@ -240,7 +247,8 @@ export function serializeTiptapToMarkdown(doc: JSONContent | null | undefined): 
  * Converts GFM task list checkboxes into Tiptap's `<ul data-type="taskList">` structure.
  */
 export function parseMarkdownToTiptapHtml(markdown: string): string {
-  const rawHtml = marked.parse(markdown || '', {
+  const preprocessed = convertWikilinksToHtmlSpans(markdown || '');
+  const rawHtml = marked.parse(preprocessed, {
     gfm: true,
     breaks: false,
     async: false,
@@ -248,7 +256,18 @@ export function parseMarkdownToTiptapHtml(markdown: string): string {
 
   const cleanHtml = DOMPurify.sanitize(rawHtml, {
     USE_PROFILES: { html: true },
-    ADD_ATTR: ['data-type', 'data-checked', 'checked', 'type', 'colspan', 'rowspan'],
+    ADD_ATTR: [
+      'data-type',
+      'data-checked',
+      'data-target',
+      'data-alias',
+      'data-note-id',
+      'class',
+      'checked',
+      'type',
+      'colspan',
+      'rowspan',
+    ],
     FORBID_TAGS: ['script', 'style', 'iframe', 'object', 'embed', 'form'],
   });
 
