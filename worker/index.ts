@@ -10,6 +10,15 @@ import type {
 } from '../shared/types';
 import { runWeeklyGarbageCollection } from './cron/gc';
 import { mcpAuthMiddleware } from './mcp/auth';
+import {
+  handleAuthServerMetadata,
+  handleOAuthAuthorizeGet,
+  handleOAuthAuthorizePost,
+  handleOAuthRegister,
+  handleOAuthRevoke,
+  handleOAuthToken,
+  handleProtectedResourceMetadata,
+} from './mcp/oauth';
 import { handleMcpRequest } from './mcp/server';
 import { cfAccessAuthMiddleware } from './middleware/auth';
 import type { AuthVariables, Env } from './types';
@@ -193,7 +202,18 @@ export function createApp() {
     return c.json({ error: 'internal_error', message: 'Unexpected server error' }, 500);
   });
 
-  // Streamable HTTP Model Context Protocol (MCP) endpoint for AI agents (Bearer MCP_API_KEY or Access JWT)
+  // OAuth 2.1 discovery & endpoints for Gemini Connected Apps and remote MCP clients
+  app.on(['GET', 'OPTIONS'], '/.well-known/oauth-protected-resource', handleProtectedResourceMetadata);
+  app.on(['GET', 'OPTIONS'], '/.well-known/oauth-protected-resource/mcp', handleProtectedResourceMetadata);
+  app.on(['GET', 'OPTIONS'], '/.well-known/oauth-authorization-server', handleAuthServerMetadata);
+  app.on(['GET', 'OPTIONS'], '/.well-known/openid-configuration', handleAuthServerMetadata);
+  app.on(['POST', 'OPTIONS'], '/oauth/register', handleOAuthRegister);
+  app.get('/oauth/authorize', handleOAuthAuthorizeGet);
+  app.post('/oauth/authorize', handleOAuthAuthorizePost);
+  app.on(['POST', 'OPTIONS'], '/oauth/token', handleOAuthToken);
+  app.on(['POST', 'OPTIONS'], '/oauth/revoke', handleOAuthRevoke);
+
+  // Streamable HTTP Model Context Protocol (MCP) endpoint for AI agents (Bearer MCP_API_KEY, OAuth 2.1, or Access JWT)
   app.use('/mcp', mcpAuthMiddleware);
   app.use('/mcp/*', mcpAuthMiddleware);
   app.all('/mcp', handleMcpRequest);

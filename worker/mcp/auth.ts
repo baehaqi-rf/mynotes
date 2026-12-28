@@ -55,11 +55,28 @@ function extractAccessJwt(request: Request): string | null {
   return null;
 }
 
+async function sha256Hex(value: string): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value));
+  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+function buildWwwAuthenticate(requestUrl: string, error?: string): string {
+  const origin = new URL(requestUrl).origin;
+  const parts = [
+    'realm="MyNotes MCP"',
+    `resource_metadata="${origin}/.well-known/oauth-protected-resource/mcp"`,
+    'scope="notes:read notes:write"',
+  ];
+  if (error) parts.push(`error="${error}"`);
+  return `Bearer ${parts.join(', ')}`;
+}
+
 /**
  * Authenticates requests to `/mcp` using either:
- * 1. `Authorization: Bearer <MCP_API_KEY>` (or `X-API-Key`) verified in constant time, OR
- * 2. A valid Cloudflare Access JWT for `OWNER_EMAIL` (fallback for authenticated browser/Access clients).
- * Fails closed if neither is valid.
+ * 1. `Authorization: Bearer <MCP_API_KEY>` (or `X-API-Key`) verified in constant time,
+ * 2. A valid, non-expired OAuth 2.1 access token stored hashed in D1 (`oauth_tokens`), OR
+ * 3. A valid Cloudflare Access JWT for `OWNER_EMAIL`.
+ * Fails closed and advertises RFC 9728 `resource_metadata` for OAuth auto-discovery.
  */
 export async function mcpAuthMiddleware(
   c: Context<{ Bindings: Env; Variables: AuthVariables }>,
@@ -82,25 +99,45 @@ export async function mcpAuthMiddleware(
   const providedToken = extractBearerToken(c.req.raw);
   const expectedKey = env.MCP_API_KEY?.trim();
 
-  if (providedToken && expectedKey) {
-    const ok = await timingSafeTokenEqual(providedToken, expectedKey);
-    if (ok) {
+  if (providedToken) {
+    // 1. Static owner MCP_API_KEY (constant-time SHA-256 check)
+    if (expectedKey && (await timingSafeTokenEqual(providedToken, expectedKey))) {
       c.set('userEmail', env.OWNER_EMAIL || 'mcp-owner');
       await next();
       return;
     }
-    c.header('WWW-Authenticate', 'Bearer realm="MyNotes MCP", error="invalid_token"');
+
+    // 2. OAuth 2.1 access token (for Gemini Connected Apps, Claude, etc.)
+    if (providedToken.startsWith('mynotes_at_')) {
+      try {
+        const tokenHash = await sha256Hex(providedToken);
+        const row = await env.DB.prepare(
+          'SELECT id, access_expires_at FROM oauth_tokens WHERE access_token_hash = ?',
+        )
+          .bind(tokenHash)
+          .first<{ id: string; access_expires_at: number }>();
+        if (row && row.access_expires_at > Date.now()) {
+          c.set('userEmail', env.OWNER_EMAIL || 'mcp-oauth');
+          await next();
+          return;
+        }
+      } catch {
+        // Fall through to 401 if table not migrated or query fails
+      }
+    }
+
+    c.header('WWW-Authenticate', buildWwwAuthenticate(c.req.url, 'invalid_token'));
     return c.json(
       {
         jsonrpc: '2.0',
-        error: { code: -32001, message: 'Unauthorized: invalid MCP Bearer token' },
+        error: { code: -32001, message: 'Unauthorized: invalid or expired MCP Bearer token' },
         id: null,
       },
       401,
     );
   }
 
-  // Fallback: valid Cloudflare Access JWT if present
+  // 3. Fallback: valid Cloudflare Access JWT if present
   const accessJwt = extractAccessJwt(c.req.raw);
   if (accessJwt && env.CF_ACCESS_TEAM_DOMAIN && env.CF_ACCESS_AUD && env.OWNER_EMAIL) {
     const result = await verifyCloudflareAccessJwt({
@@ -130,13 +167,13 @@ export async function mcpAuthMiddleware(
     );
   }
 
-  c.header('WWW-Authenticate', 'Bearer realm="MyNotes MCP"');
+  c.header('WWW-Authenticate', buildWwwAuthenticate(c.req.url));
   return c.json(
     {
       jsonrpc: '2.0',
       error: {
         code: -32001,
-        message: 'Unauthorized: provide Authorization: Bearer <MCP_API_KEY>',
+        message: 'Unauthorized: provide Authorization: Bearer <token> or authenticate via OAuth 2.1',
       },
       id: null,
     },
