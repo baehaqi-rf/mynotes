@@ -1,0 +1,596 @@
+import { useCallback, useEffect, useState } from 'react';
+import { useLiveQuery } from 'dexie-react-hooks';
+import {
+  AlertTriangle,
+  Download,
+  FilePlus2,
+  Folder as FolderIcon,
+  History,
+  PanelLeft,
+  Pin,
+  RefreshCw,
+  Trash2,
+} from 'lucide-react';
+import type { NoteRevisionRecord } from '@shared/types';
+import { db, type LocalFolder, type LocalNote } from '@/db/dexie';
+import { syncEngine, type SyncStateSnapshot } from '@/sync/syncEngine';
+import { NoteEditor } from '@/editor/NoteEditor';
+import { parseMarkdownToTiptapHtml } from '@/editor/markdownSerializer';
+import { Sidebar, type SidebarFilter, type ThemePreference } from '@/components/Sidebar';
+import { CommandPaletteModal } from '@/components/CommandPaletteModal';
+import { RevisionHistoryModal } from '@/components/RevisionHistoryModal';
+import { ConflictModal } from '@/components/ConflictModal';
+import { LockWipeModal } from '@/components/LockWipeModal';
+import { exportNoteAsMarkdown, exportWorkspaceAsZip } from '@/utils/exportZip';
+
+const THEME_STORAGE_KEY = 'mynotes-theme-pref';
+
+function stripFrontmatter(md: string): { title?: string; body: string } {
+  const match = md.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?/);
+  if (!match) return { body: md };
+  const fm = match[1];
+  const titleMatch = fm.match(/^title:\s*["']?(.+?)["']?\s*$/m);
+  return {
+    title: titleMatch?.[1]?.trim(),
+    body: md.slice(match[0].length),
+  };
+}
+
+export function App() {
+  const folders = useLiveQuery(() => db.folders.toArray(), [], [] as LocalFolder[]);
+  const notes = useLiveQuery(() => db.notes.toArray(), [], [] as LocalNote[]);
+
+  const [syncState, setSyncState] = useState<SyncStateSnapshot>(() => syncEngine.getSnapshot());
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [filter, setFilter] = useState<SidebarFilter>({ kind: 'all' });
+  const [activeNoteId, setActiveNoteId] = useState<string | null>(null);
+  const [rawMode, setRawMode] = useState(false);
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const [revisionsOpen, setRevisionsOpen] = useState(false);
+  const [lockWipeOpen, setLockWipeOpen] = useState(false);
+  const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [theme, setTheme] = useState<ThemePreference>(() => {
+    try {
+      const saved = localStorage.getItem(THEME_STORAGE_KEY);
+      if (saved === 'light' || saved === 'dark' || saved === 'system') return saved;
+    } catch {
+      // Ignore storage access error
+    }
+    return 'system';
+  });
+
+  const showToast = useCallback((msg: string) => {
+    setToastMessage(msg);
+  }, []);
+
+  useEffect(() => {
+    if (!toastMessage) return;
+    const t = setTimeout(() => setToastMessage(null), 2600);
+    return () => clearTimeout(t);
+  }, [toastMessage]);
+
+  // Apply color-scheme preference cleanly on :root
+  useEffect(() => {
+    const root = document.documentElement;
+    if (theme === 'system') {
+      root.removeAttribute('data-theme');
+    } else {
+      root.setAttribute('data-theme', theme);
+    }
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, theme);
+    } catch {
+      // Ignore
+    }
+  }, [theme]);
+
+  // Start Sync Engine on mount
+  useEffect(() => {
+    const unsub = syncEngine.subscribe(setSyncState);
+    void syncEngine.start();
+    return () => {
+      unsub();
+      syncEngine.stop();
+    };
+  }, []);
+
+  const activeNote = notes.find((n) => n.id === activeNoteId) ?? null;
+
+  // Auto-select most recent active note once hydrated
+  useEffect(() => {
+    if (activeNoteId && notes.some((n) => n.id === activeNoteId)) {
+      return;
+    }
+    const firstActive = notes
+      .filter((n) => n.deleted_at === null)
+      .sort((a, b) => (a.is_pinned === b.is_pinned ? b.updated_at - a.updated_at : a.is_pinned ? -1 : 1))[0];
+    if (firstActive) {
+      setActiveNoteId(firstActive.id);
+    }
+  }, [notes, activeNoteId]);
+
+  // Lazy-load content when opening a note whose body isn't cached yet
+  useEffect(() => {
+    if (!activeNoteId) return;
+    const target = notes.find((n) => n.id === activeNoteId);
+    if (target && !target.is_content_loaded) {
+      void syncEngine.ensureNoteContentLoaded(activeNoteId);
+    }
+  }, [activeNoteId, notes]);
+
+  // Flush pending edits cleanly before switching away from a note
+  const handleSelectNote = useCallback(
+    (noteId: string) => {
+      if (noteId !== activeNoteId) {
+        void syncEngine.flushOutbox();
+        setActiveNoteId(noteId);
+      }
+    },
+    [activeNoteId],
+  );
+
+  const handleCreateNote = useCallback(
+    async (folderId?: string | null) => {
+      const now = Date.now();
+      const id = crypto.randomUUID();
+      const newNote: LocalNote = {
+        id,
+        folder_id: folderId ?? (filter.kind === 'folder' ? filter.folderId : null),
+        title: 'Untitled',
+        content_json: JSON.stringify({ type: 'doc', content: [{ type: 'paragraph' }] }),
+        content_md: '',
+        tags: filter.kind === 'tag' ? [filter.tag] : [],
+        is_pinned: filter.kind === 'pinned',
+        version: 1,
+        sync_seq: 0,
+        created_at: now,
+        updated_at: now,
+        deleted_at: null,
+        is_content_loaded: true,
+      };
+      await syncEngine.saveNoteLocal(newNote, 'create');
+      if (filter.kind === 'trash') {
+        setFilter({ kind: 'all' });
+      }
+      setActiveNoteId(id);
+    },
+    [filter],
+  );
+
+  const handleImportMarkdownFiles = useCallback(
+    async (files: File[], targetFolderId?: string | null) => {
+      let lastImportedId: string | null = null;
+      for (const file of files) {
+        const rawText = await file.text();
+        const { title: fmTitle, body } = stripFrontmatter(rawText);
+        const headingMatch = body.match(/^#\s+(.+)$/m);
+        const derivedTitle =
+          fmTitle || headingMatch?.[1]?.trim() || file.name.replace(/\.(md|markdown)$/i, '');
+
+        const now = Date.now();
+        const id = crypto.randomUUID();
+        const note: LocalNote = {
+          id,
+          folder_id:
+            targetFolderId !== undefined
+              ? targetFolderId
+              : filter.kind === 'folder'
+                ? filter.folderId
+                : null,
+          title: derivedTitle || 'Imported Note',
+          content_json: '{}', // Parsed seamlessly into Tiptap on mount
+          content_md: body.trim(),
+          tags: [],
+          is_pinned: false,
+          version: 1,
+          sync_seq: 0,
+          created_at: now,
+          updated_at: now,
+          deleted_at: null,
+          is_content_loaded: true,
+        };
+        await syncEngine.saveNoteLocal(note, 'create');
+        lastImportedId = id;
+      }
+
+      if (lastImportedId) {
+        setActiveNoteId(lastImportedId);
+        showToast(`Imported ${files.length} Markdown file(s)`);
+      }
+    },
+    [filter, showToast],
+  );
+
+  const handleCreateFolder = useCallback(
+    async (name: string, parentId: string | null) => {
+      const now = Date.now();
+      const folder: LocalFolder = {
+        id: crypto.randomUUID(),
+        name,
+        parent_id: parentId,
+        sort_order: folders.length,
+        sync_seq: 0,
+        created_at: now,
+        updated_at: now,
+        deleted_at: null,
+      };
+      await syncEngine.saveFolderLocal(folder, 'create');
+      setFilter({ kind: 'folder', folderId: folder.id });
+      showToast(`Created folder "${name}"`);
+    },
+    [folders.length, showToast],
+  );
+
+  const handleDeleteFolder = useCallback(
+    async (folderId: string) => {
+      await syncEngine.deleteFolderLocal(folderId);
+      if (filter.kind === 'folder' && filter.folderId === folderId) {
+        setFilter({ kind: 'all' });
+      }
+      showToast('Folder moved to trash');
+    },
+    [filter, showToast],
+  );
+
+  const handleNoteChange = useCallback(
+    async (patch: {
+      title?: string;
+      content_json?: string;
+      content_md?: string;
+      tags?: string[];
+      folder_id?: string | null;
+      is_pinned?: boolean;
+    }) => {
+      if (!activeNoteId) return;
+      const current = await db.notes.get(activeNoteId);
+      if (!current) return;
+
+      const updated: LocalNote = {
+        ...current,
+        ...patch,
+        updated_at: Date.now(),
+        is_content_loaded: true,
+      };
+      await syncEngine.saveNoteLocal(updated, 'update');
+    },
+    [activeNoteId],
+  );
+
+  const handleDeleteNote = useCallback(
+    async (noteId: string, hard = false) => {
+      await syncEngine.deleteNoteLocal(noteId, hard);
+      if (activeNoteId === noteId) {
+        setActiveNoteId(null);
+      }
+      showToast(hard ? 'Note permanently deleted' : 'Note moved to Trash');
+    },
+    [activeNoteId, showToast],
+  );
+
+  const handleRestoreNote = useCallback(
+    async (noteId: string) => {
+      await syncEngine.restoreNoteLocal(noteId);
+      showToast('Note restored from Trash');
+    },
+    [showToast],
+  );
+
+  const handleTogglePin = useCallback(
+    async (noteId: string) => {
+      const target = await db.notes.get(noteId);
+      if (!target) return;
+      await syncEngine.saveNoteLocal(
+        { ...target, is_pinned: !target.is_pinned, updated_at: Date.now() },
+        'update',
+      );
+    },
+    [],
+  );
+
+  const handleRestoreRevision = useCallback(
+    async (rev: NoteRevisionRecord) => {
+      if (!activeNote) return;
+      const restored: LocalNote = {
+        ...activeNote,
+        title: rev.title,
+        content_json: rev.content_json || '{}',
+        content_md: rev.content_md,
+        updated_at: Date.now(),
+        is_content_loaded: true,
+      };
+      // If snapshot had only markdown, keep valid JSON conversion ready
+      if (restored.content_json === '{}' && restored.content_md) {
+        parseMarkdownToTiptapHtml(restored.content_md);
+      }
+      await syncEngine.saveNoteLocal(restored, 'update');
+      void syncEngine.flushOutbox();
+      showToast(`Restored snapshot v${rev.version}`);
+    },
+    [activeNote, showToast],
+  );
+
+  const handleExportZip = useCallback(async () => {
+    try {
+      showToast('Exporting workspace archive…');
+      const count = await exportWorkspaceAsZip();
+      showToast(`Exported ${count} note(s) to .zip backup`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Export failed');
+    }
+  }, [showToast]);
+
+  // Global keyboard shortcuts (PRD §3.5 & §8): Ctrl+K / Cmd+K, Ctrl+\ / Cmd+\, Alt+N
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const mod = e.metaKey || e.ctrlKey;
+      if (mod && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setCommandPaletteOpen((prev) => !prev);
+      } else if (mod && e.key === '\\') {
+        e.preventDefault();
+        setSidebarOpen((prev) => !prev);
+      } else if (e.altKey && e.key.toLowerCase() === 'n') {
+        e.preventDefault();
+        void handleCreateNote();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [handleCreateNote]);
+
+  const activeFolders = folders.filter((f) => f.deleted_at === null);
+
+  return (
+    <div className="flex h-full flex-col overflow-hidden bg-[var(--surface-base)] text-[var(--text-primary)]">
+      {/* Graceful Session Expiry Banner (PRD §3.6) */}
+      {syncState.status === 'session_expired' && (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-500/30 bg-amber-500/15 px-4 py-2 text-xs font-medium text-amber-800 dark:text-amber-200"
+        >
+          <span className="flex items-center gap-2">
+            <AlertTriangle className="h-4 w-4 shrink-0 text-amber-500" />
+            Sesi Login Habis — Draft Aman di Lokal, Klik untuk Login Ulang
+          </span>
+          <button
+            type="button"
+            onClick={() => window.location.reload()}
+            className="inline-flex items-center gap-1 rounded-md bg-amber-600 px-3 py-1 text-xs font-semibold text-white hover:bg-amber-700"
+          >
+            <RefreshCw className="h-3 w-3" />
+            Login Ulang
+          </button>
+        </div>
+      )}
+
+      {/* Main 2-Pane Workspace */}
+      <div className="flex min-h-0 flex-1 overflow-hidden">
+        {sidebarOpen && (
+          <Sidebar
+            folders={folders}
+            notes={notes}
+            activeNoteId={activeNoteId}
+            filter={filter}
+            syncState={syncState}
+            theme={theme}
+            onChangeFilter={setFilter}
+            onSelectNote={handleSelectNote}
+            onCreateNote={handleCreateNote}
+            onCreateFolder={handleCreateFolder}
+            onDeleteFolder={handleDeleteFolder}
+            onDeleteNote={handleDeleteNote}
+            onRestoreNote={handleRestoreNote}
+            onTogglePin={handleTogglePin}
+            onOpenCommandPalette={() => setCommandPaletteOpen(true)}
+            onImportMarkdownFiles={handleImportMarkdownFiles}
+            onExportZip={handleExportZip}
+            onManualSync={() => void syncEngine.syncNow()}
+            onChangeTheme={setTheme}
+            onOpenLockWipe={() => setLockWipeOpen(true)}
+          />
+        )}
+
+        {/* Right Pane: Editor Header + Writing Canvas */}
+        <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
+          <header className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--surface-base)] px-3.5">
+            <div className="flex min-w-0 items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setSidebarOpen((prev) => !prev)}
+                title="Toggle sidebar (Ctrl+\)"
+                aria-label="Toggle sidebar"
+                className="rounded-lg p-1.5 text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]"
+              >
+                <PanelLeft className="h-4 w-4" />
+              </button>
+
+              {activeNote && (
+                <div className="flex min-w-0 items-center gap-1.5 text-xs text-[var(--text-secondary)]">
+                  <FolderIcon className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+                  <select
+                    aria-label="Note folder"
+                    value={activeNote.folder_id ?? ''}
+                    onChange={(e) =>
+                      void handleNoteChange({
+                        folder_id: e.target.value ? e.target.value : null,
+                      })
+                    }
+                    className="max-w-44 truncate rounded-md bg-transparent py-1 pr-2 text-xs font-medium text-[var(--text-secondary)] outline-none hover:bg-[var(--surface-hover)]"
+                  >
+                    <option value="">No Folder</option>
+                    {activeFolders.map((f) => (
+                      <option key={f.id} value={f.id}>
+                        {f.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+            </div>
+
+            {activeNote && (
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => void handleTogglePin(activeNote.id)}
+                  title={activeNote.is_pinned ? 'Unpin note' : 'Pin note'}
+                  aria-label={activeNote.is_pinned ? 'Unpin note' : 'Pin note'}
+                  className={`rounded-lg p-1.5 transition-colors ${
+                    activeNote.is_pinned
+                      ? 'bg-[var(--accent)]/12 text-[var(--accent)]'
+                      : 'text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  <Pin className="h-4 w-4" />
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setRevisionsOpen(true)}
+                  title="Revision history (last 10 snapshots)"
+                  className="inline-flex items-center gap-1 rounded-lg px-2 py-1.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]"
+                >
+                  <History className="h-4 w-4" />
+                  <span className="hidden sm:inline">History</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    exportNoteAsMarkdown(activeNote);
+                    showToast('Exported note as .md');
+                  }}
+                  title="Export note as .md"
+                  className="inline-flex items-center gap-1 rounded-lg px-2 py-1.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]"
+                >
+                  <Download className="h-4 w-4" />
+                  <span className="hidden sm:inline">Export .md</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => void handleDeleteNote(activeNote.id, activeNote.deleted_at !== null)}
+                  title={activeNote.deleted_at ? 'Delete permanently' : 'Move to Trash'}
+                  aria-label="Delete note"
+                  className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-red-500/10 hover:text-red-500"
+                >
+                  <Trash2 className="h-4 w-4" />
+                </button>
+              </div>
+            )}
+          </header>
+
+          {activeNote ? (
+            <div className="min-h-0 flex-1">
+              <NoteEditor
+                note={activeNote}
+                rawMode={rawMode}
+                onToggleRawMode={() => setRawMode((prev) => !prev)}
+                onChangeNote={(patch) => void handleNoteChange(patch)}
+                onToast={showToast}
+                onMarkdownFileDrop={(file) => void handleImportMarkdownFiles([file])}
+              />
+            </div>
+          ) : (
+            <div
+              onDragOver={(e) => {
+                if (Array.from(e.dataTransfer.types).includes('Files')) e.preventDefault();
+              }}
+              onDrop={(e) => {
+                e.preventDefault();
+                const mdFiles = Array.from(e.dataTransfer.files).filter((f) =>
+                  /\.(md|markdown)$/i.test(f.name),
+                );
+                if (mdFiles.length > 0) void handleImportMarkdownFiles(mdFiles);
+              }}
+              className="flex flex-1 flex-col items-center justify-center p-8 text-center"
+            >
+              <div className="mb-4 flex h-12 w-12 items-center justify-center rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface-sidebar)] text-[var(--accent)]">
+                <FilePlus2 className="h-6 w-6" />
+              </div>
+              <h1 className="font-display text-xl font-bold tracking-tight text-[var(--text-primary)]">
+                Your Personal Local-First Workspace
+              </h1>
+              <p className="mt-2 max-w-md text-sm leading-relaxed text-[var(--text-secondary)]">
+                Zero-latency typing stored in IndexedDB, synced monotonically to Cloudflare D1, with Shiki code blocks and 60 FPS Excel tables.
+              </p>
+              <div className="mt-6 flex flex-wrap items-center justify-center gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => void handleCreateNote()}
+                  className="inline-flex items-center gap-2 rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-semibold text-white shadow-xs hover:opacity-90"
+                >
+                  <FilePlus2 className="h-4 w-4" />
+                  Create First Note
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setCommandPaletteOpen(true)}
+                  className="inline-flex items-center gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-elevated)] px-4 py-2.5 text-sm font-medium text-[var(--text-primary)] hover:bg-[var(--surface-hover)]"
+                >
+                  Open Search (⌘K)
+                </button>
+              </div>
+            </div>
+          )}
+        </main>
+      </div>
+
+      {/* Modals (Native <dialog>) */}
+      <CommandPaletteModal
+        open={commandPaletteOpen}
+        onClose={() => setCommandPaletteOpen(false)}
+        onSelectNote={handleSelectNote}
+        onCreateNote={() => void handleCreateNote()}
+        onToggleSidebar={() => setSidebarOpen((prev) => !prev)}
+        onToggleRawMode={() => setRawMode((prev) => !prev)}
+        onExportZip={() => void handleExportZip()}
+        onRequestLockWipe={() => setLockWipeOpen(true)}
+      />
+
+      <RevisionHistoryModal
+        open={revisionsOpen}
+        noteId={activeNote?.id ?? null}
+        noteTitle={activeNote?.title ?? 'Untitled'}
+        onClose={() => setRevisionsOpen(false)}
+        onRestoreRevision={(rev) => void handleRestoreRevision(rev)}
+      />
+
+      <ConflictModal
+        conflict={syncState.conflict}
+        onResolve={async (choice) => {
+          const targetId = await syncEngine.resolveConflict(choice);
+          if (targetId) {
+            setActiveNoteId(targetId);
+            showToast(
+              choice === 'cloud'
+                ? 'Applied cloud version'
+                : choice === 'local'
+                  ? 'Overwrote cloud with local version'
+                  : 'Saved both versions (Conflict Copy created)',
+            );
+          }
+        }}
+      />
+
+      <LockWipeModal
+        open={lockWipeOpen}
+        pendingCount={syncState.pendingCount}
+        onClose={() => setLockWipeOpen(false)}
+        onConfirmWipe={() => void syncEngine.lockAndWipeLocalCache()}
+      />
+
+      {/* Non-blocking Toast */}
+      {toastMessage && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed right-5 bottom-5 z-50 rounded-xl border border-[var(--border-subtle)] bg-[var(--text-primary)] px-4 py-2.5 text-xs font-medium text-[var(--surface-base)] shadow-lg"
+        >
+          {toastMessage}
+        </div>
+      )}
+    </div>
+  );
+}
+export default App;

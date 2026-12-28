@@ -1,0 +1,329 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-display: "Plus Jakarta Sans", "Inter", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+/* Modern Web Guidance: color-scheme on :root with light-dark() + prefers-color-scheme fallback */
+:root {
+  --surface-base-light: #ffffff;
+  --surface-base-dark: #111315;
+  --surface-sidebar-light: #f7f8fa;
+  --surface-sidebar-dark: #16191d;
+  --surface-elevated-light: #ffffff;
+  --surface-elevated-dark: #1b1f24;
+  --surface-hover-light: #eef1f5;
+  --surface-hover-dark: #22272e;
+  --surface-active-light: #e6ecf5;
+  --surface-active-dark: #28303a;
+  --surface-code-light: #f8fafc;
+  --surface-code-dark: #14181d;
+  --surface-code-header-light: #f1f5f9;
+  --surface-code-header-dark: #1c2128;
+
+  --border-subtle-light: #e4e8ee;
+  --border-subtle-dark: #2a3038;
+  --border-strong-light: #cbd5e1;
+  --border-strong-dark: #3b4452;
+
+  --text-primary-light: #111827;
+  --text-primary-dark: #f1f5f9;
+  --text-secondary-light: #475569;
+  --text-secondary-dark: #a6b2c2;
+  --text-muted-light: #64748b;
+  --text-muted-dark: #7d8a9c;
+
+  --accent-light: #0f766e;
+  --accent-dark: #2dd4bf;
+
+  --scrollbar-thumb-light: #cbd5e1;
+  --scrollbar-thumb-dark: #3b4452;
+  --scrollbar-track-light: transparent;
+  --scrollbar-track-dark: transparent;
+
+  /* Default light tokens (fallback for browsers without light-dark()) */
+  --surface-base: var(--surface-base-light);
+  --surface-sidebar: var(--surface-sidebar-light);
+  --surface-elevated: var(--surface-elevated-light);
+  --surface-hover: var(--surface-hover-light);
+  --surface-active: var(--surface-active-light);
+  --surface-code: var(--surface-code-light);
+  --surface-code-header: var(--surface-code-header-light);
+  --border-subtle: var(--border-subtle-light);
+  --border-strong: var(--border-strong-light);
+  --text-primary: var(--text-primary-light);
+  --text-secondary: var(--text-secondary-light);
+  --text-muted: var(--text-muted-light);
+  --accent: var(--accent-light);
+  --scrollbar-thumb: var(--scrollbar-thumb-light);
+  --scrollbar-track: var(--scrollbar-track-light);
+
+  @media (prefers-color-scheme: dark) {
+    --surface-base: var(--surface-base-dark);
+    --surface-sidebar: var(--surface-sidebar-dark);
+    --surface-elevated: var(--surface-elevated-dark);
+    --surface-hover: var(--surface-hover-dark);
+    --surface-active: var(--surface-active-dark);
+    --surface-code: var(--surface-code-dark);
+    --surface-code-header: var(--surface-code-header-dark);
+    --border-subtle: var(--border-subtle-dark);
+    --border-strong: var(--border-strong-dark);
+    --text-primary: var(--text-primary-dark);
+    --text-secondary: var(--text-secondary-dark);
+    --text-muted: var(--text-muted-dark);
+    --accent: var(--accent-dark);
+    --scrollbar-thumb: var(--scrollbar-thumb-dark);
+    --scrollbar-track: var(--scrollbar-track-dark);
+  }
+
+  @supports (color: light-dark(white, black)) {
+    --surface-base: light-dark(var(--surface-base-light), var(--surface-base-dark));
+    --surface-sidebar: light-dark(var(--surface-sidebar-light), var(--surface-sidebar-dark));
+    --surface-elevated: light-dark(var(--surface-elevated-light), var(--surface-elevated-dark));
+    --surface-hover: light-dark(var(--surface-hover-light), var(--surface-hover-dark));
+    --surface-active: light-dark(var(--surface-active-light), var(--surface-active-dark));
+    --surface-code: light-dark(var(--surface-code-light), var(--surface-code-dark));
+    --surface-code-header: light-dark(var(--surface-code-header-light), var(--surface-code-header-dark));
+    --border-subtle: light-dark(var(--border-subtle-light), var(--border-subtle-dark));
+    --border-strong: light-dark(var(--border-strong-light), var(--border-strong-dark));
+    --text-primary: light-dark(var(--text-primary-light), var(--text-primary-dark));
+    --text-secondary: light-dark(var(--text-secondary-light), var(--text-secondary-dark));
+    --text-muted: light-dark(var(--text-muted-light), var(--text-muted-dark));
+    --accent: light-dark(var(--accent-light), var(--accent-dark));
+    --scrollbar-thumb: light-dark(var(--scrollbar-thumb-light), var(--scrollbar-thumb-dark));
+    --scrollbar-track: light-dark(var(--scrollbar-track-light), var(--scrollbar-track-dark));
+  }
+
+  color-scheme: light dark;
+  accent-color: var(--accent);
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+}
+
+/* Fallback scrollbar styling for older WebKit browsers */
+@supports not (scrollbar-color: auto) {
+  ::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: var(--scrollbar-thumb);
+    border-radius: 999px;
+  }
+  ::-webkit-scrollbar-track {
+    background: var(--scrollbar-track);
+  }
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  background-color: var(--surface-base);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Native <dialog> modal scroll containment (Modern Web Guidance) */
+dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog::backdrop {
+  background: rgb(0 0 0 / 0.52);
+  backdrop-filter: blur(4px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+/* Shiki Dual Theme Token Resolution */
+.shiki-token {
+  color: var(--shiki-light);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .shiki-token {
+    color: var(--shiki-dark);
+  }
+}
+
+:root[data-theme="dark"] .shiki-token {
+  color: var(--shiki-dark);
+}
+
+/* Rich Text / Tiptap Editor Typography */
+.mynotes-prose {
+  font-size: 15.5px;
+  line-height: 1.72;
+  color: var(--text-primary);
+}
+
+.mynotes-prose > * + * {
+  margin-top: 0.75em;
+}
+
+.mynotes-prose h1 {
+  font-family: var(--font-display);
+  font-size: 1.85rem;
+  font-weight: 700;
+  letter-spacing: -0.025em;
+  line-height: 1.25;
+  margin-top: 1.5em;
+}
+
+.mynotes-prose h2 {
+  font-family: var(--font-display);
+  font-size: 1.4rem;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  line-height: 1.3;
+  margin-top: 1.35em;
+}
+
+.mynotes-prose h3 {
+  font-family: var(--font-display);
+  font-size: 1.15rem;
+  font-weight: 600;
+  line-height: 1.35;
+  margin-top: 1.15em;
+}
+
+.mynotes-prose p.is-editor-empty:first-child::before {
+  content: attr(data-placeholder);
+  float: left;
+  height: 0;
+  pointer-events: none;
+  color: var(--text-muted);
+  opacity: 0.65;
+}
+
+.mynotes-prose a {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.mynotes-prose code:not(pre code) {
+  font-family: var(--font-mono);
+  font-size: 0.86em;
+  padding: 0.15em 0.4em;
+  border-radius: 6px;
+  background-color: var(--surface-code-header);
+  border: 1px solid var(--border-subtle);
+}
+
+.mynotes-prose blockquote {
+  border-left: 3px solid var(--accent);
+  padding-left: 1rem;
+  color: var(--text-secondary);
+  font-style: italic;
+}
+
+.mynotes-prose hr {
+  border: none;
+  border-top: 1px solid var(--border-subtle);
+  margin: 1.5rem 0;
+}
+
+.mynotes-prose ul:not([data-type="taskList"]) {
+  list-style-type: disc;
+  padding-left: 1.5rem;
+}
+
+.mynotes-prose ol {
+  list-style-type: decimal;
+  padding-left: 1.5rem;
+}
+
+.mynotes-prose ul[data-type="taskList"] {
+  list-style: none;
+  padding-left: 0;
+}
+
+.mynotes-prose ul[data-type="taskList"] li {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.55rem;
+  margin-top: 0.35rem;
+}
+
+.mynotes-prose ul[data-type="taskList"] li > label {
+  flex: 0 0 auto;
+  margin-top: 0.25rem;
+  user-select: none;
+}
+
+.mynotes-prose ul[data-type="taskList"] li > div {
+  flex: 1 1 auto;
+}
+
+.mynotes-prose ul[data-type="taskList"] li[data-checked="true"] > div {
+  text-decoration: line-through;
+  color: var(--text-muted);
+}
+
+/* Excel-friendly interactive Tiptap tables (<= 50 rows) with horizontal scroll */
+.mynotes-prose .tableWrapper {
+  overflow-x: auto;
+  margin: 1.25rem 0;
+  border-radius: 12px;
+  border: 1px solid var(--border-subtle);
+}
+
+.mynotes-prose table.mynotes-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-family: var(--font-mono);
+  font-size: 13px;
+  line-height: 1.5;
+  table-layout: auto;
+}
+
+.mynotes-prose table.mynotes-table th,
+.mynotes-prose table.mynotes-table td {
+  min-width: 110px;
+  border-right: 1px solid var(--border-subtle);
+  border-bottom: 1px solid var(--border-subtle);
+  padding: 0.5rem 0.75rem;
+  vertical-align: top;
+  position: relative;
+}
+
+.mynotes-prose table.mynotes-table th {
+  background-color: var(--surface-code-header);
+  font-weight: 600;
+  text-align: left;
+  color: var(--text-primary);
+}
+
+.mynotes-prose table.mynotes-table tr:last-child td {
+  border-bottom: none;
+}
+
+.mynotes-prose table.mynotes-table th:last-child,
+.mynotes-prose table.mynotes-table td:last-child {
+  border-right: none;
+}
+
+.mynotes-prose table.mynotes-table .selectedCell::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  pointer-events: none;
+}
+
+.mynotes-prose table.mynotes-table p {
+  margin: 0;
+}

@@ -1,0 +1,5 @@
+# Local development only — NEVER commit .dev.vars or set DEV_BYPASS_AUTH in production!
+DEV_BYPASS_AUTH=true
+OWNER_EMAIL=local@dev.mynotes
+CF_ACCESS_TEAM_DOMAIN=your-team.cloudflareaccess.com
+CF_ACCESS_AUD=
