@@ -125,8 +125,10 @@ function createShikiProseMirrorPlugin() {
 function CodeBlockView({ node, updateAttributes, extension }: NodeViewProps) {
   const [copied, setCopied] = useState(false);
   const rawLang = String(node.attrs.language ?? 'auto');
-  const showLineNumbers = Boolean(node.attrs.showLineNumbers ?? true);
-  const wordWrap = Boolean(node.attrs.wordWrap ?? false);
+  const [showLineNumbers, setShowLineNumbers] = useState(() =>
+    Boolean(node.attrs.showLineNumbers ?? true),
+  );
+  const [wordWrap, setWordWrap] = useState(() => Boolean(node.attrs.wordWrap ?? false));
   const codeText = node.textContent;
   const lineCount = Math.max(1, codeText.split('\n').length);
 
@@ -161,7 +163,11 @@ function CodeBlockView({ node, updateAttributes, extension }: NodeViewProps) {
           <select
             aria-label="Code block language"
             value={rawLang || 'auto'}
-            onChange={(e) => updateAttributes({ language: e.target.value })}
+            onChange={(e) => {
+              if (e.target.value !== (rawLang || 'auto')) {
+                updateAttributes({ language: e.target.value });
+              }
+            }}
             className="rounded-md border border-[var(--border-subtle)] bg-[var(--surface-elevated)] px-2 py-0.5 font-mono text-[11px] font-medium text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
           >
             {SUPPORTED_LANGUAGES.map((lang) => (
@@ -178,7 +184,7 @@ function CodeBlockView({ node, updateAttributes, extension }: NodeViewProps) {
         <div className="flex items-center gap-1">
           <button
             type="button"
-            onClick={() => updateAttributes({ showLineNumbers: !showLineNumbers })}
+            onClick={() => setShowLineNumbers((prev) => !prev)}
             title="Toggle line numbers"
             aria-pressed={showLineNumbers}
             className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition-colors ${
@@ -193,7 +199,7 @@ function CodeBlockView({ node, updateAttributes, extension }: NodeViewProps) {
 
           <button
             type="button"
-            onClick={() => updateAttributes({ wordWrap: !wordWrap })}
+            onClick={() => setWordWrap((prev) => !prev)}
             title="Toggle word wrap"
             aria-pressed={wordWrap}
             className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition-colors ${

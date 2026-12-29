@@ -1,6 +1,12 @@
 import Dexie from 'dexie';
 import type { FolderRecord, NoteRecord } from '@shared/types';
 import {
+  areStringArraysEqual,
+  createOutboxNoteBase,
+  tryAutoMergeNoteConflict,
+  type OutboxNoteBase,
+} from '@shared/noteEquality';
+import {
   DB_NAME,
   db,
   getLastSyncSeq,
@@ -38,6 +44,9 @@ export interface SyncStateSnapshot {
 }
 
 const DEBOUNCE_PUSH_MS = 1500;
+const BACKGROUND_PULL_INTERVAL_MS = 25_000;
+const STALE_PULL_THRESHOLD_MS = 4_000;
+const FLUSH_LOCK_NAME = 'osmium-sync-flush';
 
 class SyncEngine {
   private state: SyncStateSnapshot = {
@@ -52,6 +61,8 @@ class SyncEngine {
 
   private listeners = new Set<(state: SyncStateSnapshot) => void>();
   private pushTimer: ReturnType<typeof setTimeout> | null = null;
+  private pullInterval: ReturnType<typeof setInterval> | null = null;
+  private lastPullAt = 0;
   private isFlushing = false;
   private isPulling = false;
   private started = false;
@@ -130,6 +141,19 @@ class SyncEngine {
     window.addEventListener('beforeunload', this.handleBeforeUnload);
     window.addEventListener('pagehide', this.handleBeforeUnload);
 
+    this.pullInterval = setInterval(() => {
+      if (
+        document.visibilityState === 'visible' &&
+        navigator.onLine &&
+        !this.isFlushing &&
+        !this.isPulling &&
+        !this.state.conflict &&
+        this.state.status !== 'session_expired'
+      ) {
+        void this.pullDelta();
+      }
+    }, BACKGROUND_PULL_INTERVAL_MS);
+
     await this.initialHydrateAndSync();
   }
 
@@ -140,6 +164,10 @@ class SyncEngine {
       clearTimeout(this.pushTimer);
       this.pushTimer = null;
     }
+    if (this.pullInterval) {
+      clearInterval(this.pullInterval);
+      this.pullInterval = null;
+    }
     window.removeEventListener('online', this.handleOnline);
     window.removeEventListener('offline', this.handleOffline);
     window.removeEventListener('focus', this.handleFocusOrVisible);
@@ -148,6 +176,21 @@ class SyncEngine {
     window.removeEventListener('pagehide', this.handleBeforeUnload);
     this.unsubBroadcast?.();
     this.unsubBroadcast = null;
+  }
+
+  pullIfStale(minAgeMs = STALE_PULL_THRESHOLD_MS) {
+    if (
+      !navigator.onLine ||
+      this.isFlushing ||
+      this.isPulling ||
+      this.state.conflict ||
+      this.state.status === 'session_expired'
+    ) {
+      return;
+    }
+    if (Date.now() - this.lastPullAt >= minAgeMs) {
+      void this.pullDelta();
+    }
   }
 
   private handleOnline = () => {
@@ -353,7 +396,11 @@ class SyncEngine {
     return Math.max(now, maxSeen + 1);
   }
 
-  private async upsertNoteOutboxInTx(note: LocalNote, operation: 'create' | 'update') {
+  private async upsertNoteOutboxInTx(
+    note: LocalNote,
+    operation: 'create' | 'update',
+    baseNote?: LocalNote,
+  ) {
     const existingOutbox = await db.outbox
       .where('entity_id')
       .equals(note.id)
@@ -387,14 +434,18 @@ class SyncEngine {
           ...existingOutbox.payload,
           ...payload,
         },
+        base: existingOutbox.base ?? (baseNote ? createOutboxNoteBase(baseNote) : undefined),
         created_at: createdAt,
       });
     } else {
+      const base: OutboxNoteBase | undefined =
+        operation === 'update' ? createOutboxNoteBase(baseNote ?? note) : undefined;
       await db.outbox.add({
         entity_type: 'note',
         entity_id: note.id,
         operation,
         payload,
+        base,
         created_at: createdAt,
       });
     }
@@ -402,8 +453,9 @@ class SyncEngine {
 
   async saveNoteLocal(note: LocalNote, operation: 'create' | 'update') {
     await db.transaction('rw', [db.notes, db.outbox], async () => {
+      const existing = operation === 'update' ? await db.notes.get(note.id) : undefined;
       await db.notes.put(note);
-      await this.upsertNoteOutboxInTx(note, operation);
+      await this.upsertNoteOutboxInTx(note, operation, existing);
     });
 
     broadcastSyncEvent({ type: 'note_changed', noteId: note.id });
@@ -423,10 +475,25 @@ class SyncEngine {
     },
   ): Promise<LocalNote | undefined> {
     let updated: LocalNote | undefined;
+    let didMutate = false;
     await db.transaction('rw', [db.notes, db.outbox], async () => {
       const current = await db.notes.get(noteId);
       if (!current) return;
 
+      const hasChange =
+        (patch.title !== undefined && patch.title !== current.title) ||
+        (patch.folder_id !== undefined && patch.folder_id !== current.folder_id) ||
+        (patch.is_pinned !== undefined && patch.is_pinned !== current.is_pinned) ||
+        (patch.content_md !== undefined && patch.content_md !== current.content_md) ||
+        (patch.content_json !== undefined && patch.content_json !== current.content_json) ||
+        (patch.tags !== undefined && !areStringArraysEqual(patch.tags, current.tags));
+
+      if (!hasChange) {
+        updated = current;
+        return;
+      }
+
+      didMutate = true;
       const contentChanged =
         patch.content_json !== undefined || patch.content_md !== undefined;
       updated = {
@@ -436,10 +503,10 @@ class SyncEngine {
         is_content_loaded: contentChanged ? true : current.is_content_loaded,
       };
       await db.notes.put(updated);
-      await this.upsertNoteOutboxInTx(updated, 'update');
+      await this.upsertNoteOutboxInTx(updated, 'update', current);
     });
 
-    if (!updated) return undefined;
+    if (!updated || !didMutate) return updated;
     broadcastSyncEvent({ type: 'note_changed', noteId });
     await this.refreshPendingCount();
     this.schedulePush();
@@ -824,6 +891,20 @@ class SyncEngine {
     if (this.isFlushing || !navigator.onLine) return;
     if (this.state.status === 'session_expired') return;
 
+    if (typeof navigator !== 'undefined' && navigator.locks?.request) {
+      await navigator.locks.request(FLUSH_LOCK_NAME, async () => {
+        await this.flushOutboxInternal();
+      });
+      return;
+    }
+
+    await this.flushOutboxInternal();
+  }
+
+  private async flushOutboxInternal(): Promise<void> {
+    if (this.isFlushing || !navigator.onLine) return;
+    if (this.state.status === 'session_expired') return;
+
     const [outboxCount, blobCount] = await Promise.all([
       db.outbox.count(),
       db.pending_blobs.count(),
@@ -950,12 +1031,17 @@ class SyncEngine {
     }
   }
 
-  private async pushNoteOutboxItem(item: {
-    id?: number;
-    entity_id: string;
-    operation: string;
-    payload: Record<string, unknown>;
-  }): Promise<{ syncedVersion?: number; needsPull?: boolean }> {
+  private async pushNoteOutboxItem(
+    item: {
+      id?: number;
+      entity_id: string;
+      operation: string;
+      payload: Record<string, unknown>;
+      base?: OutboxNoteBase;
+      created_at?: number;
+    },
+    attempt = 0,
+  ): Promise<{ syncedVersion?: number; needsPull?: boolean }> {
     if (item.operation === 'create') {
       this.inFlightCreateIds.add(item.entity_id);
       try {
@@ -1003,17 +1089,73 @@ class SyncEngine {
       } catch (err) {
         if (err instanceof ConflictError) {
           const localNote = await db.notes.get(item.entity_id);
-          if (localNote) {
-            this.setState({
-              status: 'conflict',
-              conflict: {
-                noteId: item.entity_id,
-                localNote,
-                serverNote: err.serverNote,
-                outboxId: item.id,
-              },
-            });
+          if (!localNote) {
+            await db.notes.put({ ...err.serverNote, is_content_loaded: true });
+            broadcastSyncEvent({ type: 'note_changed', noteId: err.serverNote.id });
+            return { syncedVersion: err.serverNote.version };
           }
+
+          const hasNewerLocalTyping = async (): Promise<boolean> => {
+            if (item.id === undefined || item.created_at === undefined) return false;
+            const latestOutbox = await db.outbox.get(item.id);
+            return Boolean(latestOutbox && latestOutbox.created_at !== item.created_at);
+          };
+
+          const resolution = tryAutoMergeNoteConflict(
+            localNote,
+            err.serverNote,
+            item.base,
+            item.payload,
+          );
+
+          if (resolution.kind === 'adopt_server') {
+            if (await hasNewerLocalTyping()) {
+              await db.notes.update(item.entity_id, {
+                version: err.serverNote.version,
+                sync_seq: err.serverNote.sync_seq,
+                updated_at: err.serverNote.updated_at,
+              });
+            } else {
+              await db.notes.put({ ...err.serverNote, is_content_loaded: true });
+            }
+            broadcastSyncEvent({ type: 'note_changed', noteId: err.serverNote.id });
+            return { syncedVersion: err.serverNote.version };
+          }
+
+          if (resolution.kind === 'rebase' && attempt === 0) {
+            const rebased = await this.pushNoteOutboxItem(
+              {
+                ...item,
+                payload: resolution.mergedPayload,
+                base: createOutboxNoteBase(err.serverNote),
+              },
+              attempt + 1,
+            );
+            if (!(await hasNewerLocalTyping())) {
+              await db.notes.update(item.entity_id, {
+                folder_id: resolution.mergedNote.folder_id,
+                title: resolution.mergedNote.title,
+                content_json: resolution.mergedNote.content_json,
+                content_md: resolution.mergedNote.content_md,
+                tags: resolution.mergedNote.tags,
+                is_pinned: resolution.mergedNote.is_pinned,
+                deleted_at: resolution.mergedNote.deleted_at,
+                is_content_loaded: true,
+              });
+            }
+            broadcastSyncEvent({ type: 'note_changed', noteId: item.entity_id });
+            return rebased;
+          }
+
+          this.setState({
+            status: 'conflict',
+            conflict: {
+              noteId: item.entity_id,
+              localNote,
+              serverNote: err.serverNote,
+              outboxId: item.id,
+            },
+          });
           throw err;
         }
         throw err;
@@ -1090,7 +1232,8 @@ class SyncEngine {
         hasMore = delta.has_more;
       }
 
-      this.setState({ status: 'idle', lastSyncedAt: Date.now(), errorMessage: null });
+      this.lastPullAt = Date.now();
+      this.setState({ status: 'idle', lastSyncedAt: this.lastPullAt, errorMessage: null });
       broadcastSyncEvent({ type: 'sync_completed', latestSeq: cursor });
     } catch (err) {
       this.handleSyncError(err);

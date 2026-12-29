@@ -350,6 +350,10 @@ export function NoteEditor({
       const json = ed.getJSON();
       const contentJson = JSON.stringify(json);
       const contentMd = serializeTiptapToMarkdown(json);
+      if (contentJson === lastEmittedJsonRef.current && contentMd === lastEmittedMdRef.current) {
+        setIsInTable(ed.isActive('table'));
+        return;
+      }
       lastEmittedJsonRef.current = contentJson;
       lastEmittedMdRef.current = contentMd;
       rawMarkdownRef.current = contentMd;
@@ -495,12 +499,16 @@ export function NoteEditor({
       const parsedJson = parseSafeJson(note.content_json);
       if (parsedJson) {
         editor.commands.setContent(parsedJson, false);
+        lastEmittedJsonRef.current = JSON.stringify(editor.getJSON());
         checkWideContent(parsedJson);
       } else if (note.content_md) {
         editor.commands.setContent(parseMarkdownToTiptapHtml(note.content_md), false);
-        checkWideContent(editor.getJSON());
+        const hydratedJson = editor.getJSON();
+        lastEmittedJsonRef.current = JSON.stringify(hydratedJson);
+        checkWideContent(hydratedJson);
       } else {
         editor.commands.setContent('', false);
+        lastEmittedJsonRef.current = JSON.stringify(editor.getJSON());
         setHasWideContent(false);
       }
       setIsInTable(editor.isActive('table'));
@@ -536,12 +544,16 @@ export function NoteEditor({
         const parsedJson = parseSafeJson(note.content_json);
         if (parsedJson) {
           editor.commands.setContent(parsedJson, false);
+          lastEmittedJsonRef.current = JSON.stringify(editor.getJSON());
           checkWideContent(parsedJson);
         } else if (note.content_md) {
           editor.commands.setContent(parseMarkdownToTiptapHtml(note.content_md), false);
-          checkWideContent(editor.getJSON());
+          const hydratedJson = editor.getJSON();
+          lastEmittedJsonRef.current = JSON.stringify(hydratedJson);
+          checkWideContent(hydratedJson);
         } else {
           editor.commands.setContent('', false);
+          lastEmittedJsonRef.current = JSON.stringify(editor.getJSON());
           setHasWideContent(false);
         }
         setIsInTable(editor.isActive('table'));
@@ -583,6 +595,7 @@ export function NoteEditor({
 
   const handleTitleChange = (nextTitle: string) => {
     setTitle(nextTitle);
+    if (nextTitle === lastEmittedTitleRef.current) return;
     lastEmittedTitleRef.current = nextTitle;
     onChangeNoteRef.current(noteIdRef.current, { title: nextTitle });
   };

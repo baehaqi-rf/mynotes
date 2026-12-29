@@ -1,4 +1,5 @@
 import { Hono, type Context } from 'hono';
+import { areNotesSemanticallyEqual } from '../shared/noteEquality';
 import {
   decodeTransportPayload,
   InvalidEncodedPayloadError,
@@ -668,18 +669,7 @@ export function createApp() {
       return c.json({ error: 'not_found', message: 'Note not found' }, 404);
     }
 
-    const enforceVersion = !body.force && typeof body.version === 'number';
-    if (enforceVersion && body.version !== existing.version) {
-      return c.json(
-        {
-          error: 'conflict',
-          message: `Version mismatch: expected ${body.version}, server is at ${existing.version}`,
-          server_note: mapNoteRow(existing),
-        },
-        409,
-      );
-    }
-
+    const existingMapped = mapNoteRow(existing);
     let nextFolderId = existing.folder_id;
     if (body.folder_id !== undefined) {
       nextFolderId = await resolveValidFolderId(c.env.DB, body.folder_id as string | null);
@@ -695,8 +685,9 @@ export function createApp() {
       body.content_json !== undefined ? (body.content_json as string) : existing.content_json;
     const nextContentMd =
       body.content_md !== undefined ? (body.content_md as string) : existing.content_md;
-    const nextTagsJson =
-      body.tags !== undefined ? JSON.stringify(normalizeTagsInput(body.tags)) : existing.tags;
+    const nextTags =
+      body.tags !== undefined ? normalizeTagsInput(body.tags) : existingMapped.tags;
+    const nextTagsJson = body.tags !== undefined ? JSON.stringify(nextTags) : existing.tags;
     const nextIsPinned =
       body.is_pinned !== undefined ? (body.is_pinned ? 1 : 0) : existing.is_pinned;
     const nextDeletedAt = body.restore ? null : existing.deleted_at;
@@ -709,6 +700,36 @@ export function createApp() {
         },
         400,
       );
+    }
+
+    const candidateComparable = {
+      folder_id: nextFolderId,
+      title: nextTitle,
+      content_md: nextContentMd,
+      tags: nextTags,
+      is_pinned: nextIsPinned === 1,
+      deleted_at: nextDeletedAt,
+    };
+    const isSemanticNoOp = areNotesSemanticallyEqual(candidateComparable, existingMapped);
+
+    const enforceVersion = !body.force && typeof body.version === 'number';
+    if (enforceVersion && body.version !== existing.version) {
+      if (isSemanticNoOp) {
+        return c.json({ ...existingMapped, propagated_count: 0 });
+      }
+      return c.json(
+        {
+          error: 'conflict',
+          message: `Version mismatch: expected ${body.version}, server is at ${existing.version}`,
+          server_note: existingMapped,
+        },
+        409,
+      );
+    }
+
+    // Skip redundant write + version bump if nothing actually changed
+    if (isSemanticNoOp && nextContentJson === existing.content_json) {
+      return c.json({ ...existingMapped, propagated_count: 0 });
     }
 
     const now = Date.now();
@@ -760,11 +781,15 @@ export function createApp() {
       if (!latestRow) {
         return c.json({ error: 'not_found', message: 'Note not found' }, 404);
       }
+      const latestMapped = mapNoteRow(latestRow);
+      if (areNotesSemanticallyEqual(candidateComparable, latestMapped)) {
+        return c.json({ ...latestMapped, propagated_count: 0 });
+      }
       return c.json(
         {
           error: 'conflict',
           message: `Version mismatch: expected ${body.version}, server is at ${latestRow.version}`,
-          server_note: mapNoteRow(latestRow),
+          server_note: latestMapped,
         },
         409,
       );

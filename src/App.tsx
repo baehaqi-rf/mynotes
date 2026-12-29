@@ -220,6 +220,7 @@ export function App() {
     (noteId: string) => {
       if (noteId !== activeNoteId) {
         void syncEngine.flushOutbox();
+        syncEngine.pullIfStale();
         setActiveNoteId(noteId);
       }
       if (typeof window !== 'undefined' && window.innerWidth < 768) {

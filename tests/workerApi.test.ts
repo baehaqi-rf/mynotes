@@ -501,6 +501,61 @@ describe('Worker API security & resilience', () => {
     expect(syncCounterBumped).toBe(true);
   });
 
+  it('returns 200 idempotently without 409 or version bump when stale-version PUT has semantically identical content', async () => {
+    const app = createApp();
+    let updateCalled = false;
+    const serverRow = {
+      id: 'note-same',
+      folder_id: null,
+      title: 'app.js',
+      content_json: '{"type":"doc","content":[]}',
+      content_md: '```\nwindow.CHMA = {};\n```',
+      tags: '["js"]',
+      is_pinned: 0,
+      version: 11,
+      sync_seq: 95,
+      created_at: 1000,
+      updated_at: 2000,
+      deleted_at: null,
+    };
+
+    const { env } = createMockEnv({
+      onDbPrepare: (sql) => {
+        if (sql.startsWith('SELECT * FROM notes WHERE id = ?')) {
+          return { first: serverRow, results: [serverRow] };
+        }
+        if (sql.includes('UPDATE notes')) {
+          updateCalled = true;
+          return { changes: 1 };
+        }
+        return undefined;
+      },
+    });
+
+    const res = await app.request(
+      '/api/notes/note-same',
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: 'app.js',
+          content_md: '```\r\nwindow.CHMA = {};\r\n```\r\n',
+          content_json: '{"type":"doc","attrs":{"wordWrap":true}}',
+          tags: ['js'],
+          is_pinned: false,
+          version: 10,
+        }),
+      },
+      env,
+    );
+
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { version: number; sync_seq: number };
+    expect(body.version).toBe(11);
+    expect(body.sync_seq).toBe(95);
+    expect(updateCalled).toBe(false);
+  });
+
   it('returns propagated_count on PUT /api/notes/:id and folder + empty content_json on POST /api/daily-note', async () => {
     const app = createApp();
     let insertedDailyJson = '';

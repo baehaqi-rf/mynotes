@@ -1,5 +1,6 @@
 import Dexie, { type Table } from 'dexie';
 import type { FolderRecord, NoteRecord } from '@shared/types';
+import type { OutboxNoteBase } from '@shared/noteEquality';
 
 export interface LocalFolder extends FolderRecord {}
 
@@ -16,6 +17,7 @@ export interface OutboxItem {
   entity_id: string;
   operation: OutboxOperation;
   payload: Record<string, unknown>;
+  base?: OutboxNoteBase;
   created_at: number;
 }
 
