@@ -162,17 +162,18 @@ async function apiFetch<T>(url: string, init: RequestInit = {}): Promise<T> {
       }
     }
 
+    const shortPath = url.split('?')[0];
     if (response.type === 'opaqueredirect' || response.status === 0) {
       throw new ApiError(
         403,
-        'Request simpan diblokir/dialihkan oleh proxy atau firewall jaringan (sesi login masih aktif).',
+        `Request ${method} ${shortPath} diblokir/dialihkan oleh proxy jaringan (sesi login masih aktif).`,
       );
     }
 
     throw new ApiError(
       response.status,
       serverMessage ||
-        `Request ditolak jaringan/proxy (HTTP ${response.status}) — sesi login masih aktif.`,
+        `Request ditolak jaringan/proxy (HTTP ${response.status} · ${method} ${shortPath}) — sesi login masih aktif.`,
     );
   }
 
@@ -298,9 +299,9 @@ export const apiClient = {
   },
 
   deleteNote(id: string, hard = false): Promise<NoteRecord | { deleted: true; id: string }> {
-    const suffix = hard ? '?hard=true' : '';
-    return apiFetch(`/api/notes/${encodeURIComponent(id)}${suffix}`, {
-      method: 'DELETE',
+    return apiFetch(`/api/notes/${encodeURIComponent(id)}/delete`, {
+      method: 'POST',
+      body: JSON.stringify({ hard }),
     });
   },
 
@@ -326,16 +327,16 @@ export const apiClient = {
     id: string,
     payload: { name?: string; parent_id?: string | null; sort_order?: number; restore?: boolean },
   ): Promise<FolderRecord> {
-    return apiFetch<FolderRecord>(`/api/folders/${encodeURIComponent(id)}`, {
-      method: 'PUT',
+    return apiFetch<FolderRecord>(`/api/folders/${encodeURIComponent(id)}/update`, {
+      method: 'POST',
       body: JSON.stringify(payload),
     });
   },
 
   deleteFolder(id: string, hard = false): Promise<FolderRecord | { deleted: true; id: string }> {
-    const suffix = hard ? '?hard=true' : '';
-    return apiFetch(`/api/folders/${encodeURIComponent(id)}${suffix}`, {
-      method: 'DELETE',
+    return apiFetch(`/api/folders/${encodeURIComponent(id)}/delete`, {
+      method: 'POST',
+      body: JSON.stringify({ hard }),
     });
   },
 

@@ -217,10 +217,16 @@ describe('src/sync/apiClient', () => {
     expect(signals[1]?.aborted).toBe(true);
   });
 
-  it('sets Content-Type: application/json on bodyless DELETE requests for CSRF middleware compatibility', async () => {
-    const capturedHeaders: Array<Record<string, string>> = [];
-    globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
-      capturedHeaders.push((init?.headers ?? {}) as Record<string, string>);
+  it('uses proxy-safe POST endpoints with Content-Type: application/json for deleteNote, updateFolder, and deleteFolder', async () => {
+    const captured: Array<{ url: string; method: string; contentType?: string; body?: string }> = [];
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      captured.push({
+        url: String(input),
+        method: init?.method ?? 'GET',
+        contentType: headers['Content-Type'],
+        body: typeof init?.body === 'string' ? init.body : undefined,
+      });
       return new Response(JSON.stringify({ deleted: true, id: 'x' }), {
         status: 200,
         headers: { 'Content-Type': 'application/json' },
@@ -228,10 +234,27 @@ describe('src/sync/apiClient', () => {
     }) as typeof fetch;
 
     await apiClient.deleteNote('note-1', true);
+    await apiClient.updateFolder('folder-1', { name: 'Renamed' });
     await apiClient.deleteFolder('folder-1', false);
 
-    expect(capturedHeaders[0]['Content-Type']).toBe('application/json');
-    expect(capturedHeaders[1]['Content-Type']).toBe('application/json');
+    expect(captured[0]).toEqual({
+      url: '/api/notes/note-1/delete',
+      method: 'POST',
+      contentType: 'application/json',
+      body: JSON.stringify({ hard: true }),
+    });
+    expect(captured[1]).toEqual({
+      url: '/api/folders/folder-1/update',
+      method: 'POST',
+      contentType: 'application/json',
+      body: JSON.stringify({ name: 'Renamed' }),
+    });
+    expect(captured[2]).toEqual({
+      url: '/api/folders/folder-1/delete',
+      method: 'POST',
+      contentType: 'application/json',
+      body: JSON.stringify({ hard: false }),
+    });
   });
 
   it('returns propagated_count from updateNote, optional folder from openOrCreateDailyNote, and calls POST /api/graph/reindex', async () => {

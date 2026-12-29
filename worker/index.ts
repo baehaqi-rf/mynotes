@@ -388,8 +388,9 @@ export function createApp() {
     return c.json(mapFolderRow(created), 201);
   });
 
-  app.put('/api/folders/:id', async (c) => {
-    const id = c.req.param('id');
+  const handleUpdateFolder = async (c: Context<{ Bindings: Env; Variables: AuthVariables }>) => {
+    const id = c.req.param('id') ?? '';
+    if (!id) return c.json({ error: 'bad_request', message: 'Missing folder id' }, 400);
     const body = await c.req.json<{
       name?: unknown;
       parent_id?: unknown;
@@ -456,11 +457,23 @@ export function createApp() {
 
     const updated = updatedRes.results?.[0] as unknown as RawFolderRow;
     return c.json(mapFolderRow(updated));
-  });
+  };
 
-  app.delete('/api/folders/:id', async (c) => {
-    const id = c.req.param('id');
-    const hard = c.req.query('hard') === 'true';
+  app.put('/api/folders/:id', handleUpdateFolder);
+  app.post('/api/folders/:id/update', handleUpdateFolder);
+
+  const handleDeleteFolder = async (c: Context<{ Bindings: Env; Variables: AuthVariables }>) => {
+    const id = c.req.param('id') ?? '';
+    if (!id) return c.json({ error: 'bad_request', message: 'Missing folder id' }, 400);
+    let hard = c.req.query('hard') === 'true';
+    if (!hard && c.req.method === 'POST') {
+      try {
+        const body = await c.req.json<{ hard?: unknown }>();
+        hard = body?.hard === true;
+      } catch {
+        // Optional empty JSON body
+      }
+    }
 
     const existing = await c.env.DB.prepare('SELECT * FROM folders WHERE id = ?')
       .bind(id)
@@ -526,7 +539,10 @@ export function createApp() {
       .bind(id)
       .first<RawFolderRow>();
     return c.json(updated ? mapFolderRow(updated) : { ...mapFolderRow(existing), deleted_at: now });
-  });
+  };
+
+  app.delete('/api/folders/:id', handleDeleteFolder);
+  app.post('/api/folders/:id/delete', handleDeleteFolder);
 
   // 4. GET /api/notes/:id — Full note + attachments
   app.get('/api/notes/:id', async (c) => {
@@ -860,10 +876,19 @@ export function createApp() {
   app.put('/api/notes/:id', handleUpdateNote);
   app.post('/api/notes/:id/update', handleUpdateNote);
 
-  // 7. DELETE /api/notes/:id — Soft Delete (Tombstone) or Hard Delete (?hard=true)
-  app.delete('/api/notes/:id', async (c) => {
-    const id = c.req.param('id');
-    const hard = c.req.query('hard') === 'true';
+  // 7. DELETE /api/notes/:id & POST /api/notes/:id/delete — Soft Delete (Tombstone) or Hard Delete (?hard=true or { hard: true })
+  const handleDeleteNote = async (c: Context<{ Bindings: Env; Variables: AuthVariables }>) => {
+    const id = c.req.param('id') ?? '';
+    if (!id) return c.json({ error: 'bad_request', message: 'Missing note id' }, 400);
+    let hard = c.req.query('hard') === 'true';
+    if (!hard && c.req.method === 'POST') {
+      try {
+        const body = await c.req.json<{ hard?: unknown }>();
+        hard = body?.hard === true;
+      } catch {
+        // Optional empty JSON body
+      }
+    }
 
     const existing = await c.env.DB.prepare('SELECT * FROM notes WHERE id = ?')
       .bind(id)
@@ -900,7 +925,10 @@ export function createApp() {
     await clearNoteLinksForNote(c.env.DB, id);
     const updated = updatedRes.results?.[0] as unknown as RawNoteRow;
     return c.json(mapNoteRow(updated));
-  });
+  };
+
+  app.delete('/api/notes/:id', handleDeleteNote);
+  app.post('/api/notes/:id/delete', handleDeleteNote);
 
   // 8. GET /api/notes/:id/revisions — Up to 10 latest snapshots
   app.get('/api/notes/:id/revisions', async (c) => {
