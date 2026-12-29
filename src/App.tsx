@@ -1182,7 +1182,7 @@ export function App() {
                 <FilePlus2 className="h-6 w-6" />
               </div>
               <h1 className="font-display text-xl font-bold tracking-tight text-[var(--text-primary)]">
-                Your Personal Second Brain Workspace
+                Osmium Second Brain Workspace
               </h1>
               <p className="mt-2 max-w-md text-sm leading-relaxed text-[var(--text-secondary)]">
                 Zero-latency typing stored in IndexedDB, synced monotonically to Cloudflare D1, with

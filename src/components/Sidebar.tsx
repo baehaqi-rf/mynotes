@@ -777,15 +777,23 @@ export function Sidebar({
 
       {/* Brand + New Note */}
       <div className="flex items-center justify-between gap-2 px-3.5 pt-3.5 pb-2">
-        <div className="flex items-center gap-2">
-          <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-[var(--text-primary)] font-display text-xs font-bold text-[var(--surface-base)]">
-            M
+        <div className="flex items-center gap-2.5">
+          <span
+            aria-hidden="true"
+            className="relative flex h-8 w-8 shrink-0 flex-col items-center justify-center rounded-lg border border-sky-300/35 bg-gradient-to-br from-slate-700 via-slate-800 to-slate-950 text-slate-50 shadow-2xs"
+          >
+            <span className="absolute top-[2.5px] left-[4px] font-mono text-[6.5px] leading-none font-semibold text-sky-200/85">
+              76
+            </span>
+            <span className="mt-1 font-display text-[13px] leading-none font-bold tracking-tight">
+              Os
+            </span>
           </span>
           <div className="leading-tight">
             <div className="font-display text-sm font-bold tracking-tight text-[var(--text-primary)]">
-              MyNotes
+              Osmium
             </div>
-            <div className="text-[10px] text-[var(--text-muted)]">Local-First · Cloudflare</div>
+            <div className="text-[10px] text-[var(--text-muted)]">76 Os · Second Brain</div>
           </div>
         </div>
 

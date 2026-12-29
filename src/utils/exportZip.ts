@@ -154,6 +154,6 @@ export async function exportWorkspaceAsZip(
   copy.set(zipped);
   const blob = new Blob([copy.buffer], { type: 'application/zip' });
   const dateTag = new Date().toISOString().slice(0, 10);
-  triggerBlobDownload(blob, `mynotes-backup-${dateTag}.zip`);
+  triggerBlobDownload(blob, `osmium-backup-${dateTag}.zip`);
   return { count: allNotes.length, unloadedOfflineCount };
 }

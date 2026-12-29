@@ -476,7 +476,7 @@ function renderConsentPage(opts: {
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Hubungkan Personal Notes (MyNotes)</title>
+  <title>Hubungkan Osmium</title>
   <style>
     :root { color-scheme: light dark; font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
     body { margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 1rem; background: #0f172a; color: #f8fafc; }
@@ -489,7 +489,8 @@ function renderConsentPage(opts: {
       .btn-secondary { background: #f1f5f9 !important; color: #0f172a !important; border-color: #cbd5e1 !important; }
     }
     .card { width: 100%; max-width: 440px; background: #1e293b; border: 1px solid #334155; border-radius: 16px; padding: 1.5rem; box-shadow: 0 20px 50px rgba(0,0,0,0.28); }
-    .badge { display: inline-flex; align-items: center; justify-content: center; width: 40px; height: 40px; border-radius: 10px; background: #0f766e; color: #fff; font-weight: 700; font-size: 16px; margin-bottom: 0.75rem; }
+    .badge { position: relative; display: inline-flex; align-items: center; justify-content: center; width: 44px; height: 44px; border-radius: 11px; border: 1px solid rgba(125,211,252,0.4); background: linear-gradient(135deg, #334155, #1e293b, #0f172a); color: #f8fafc; font-weight: 700; font-size: 18px; margin-bottom: 0.75rem; padding-top: 6px; box-sizing: border-box; }
+    .badge .num { position: absolute; top: 4px; left: 6px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 9px; font-weight: 600; color: rgba(186,230,253,0.85); line-height: 1; }
     h1 { margin: 0 0 0.4rem; font-size: 1.15rem; font-weight: 700; }
     p { margin: 0 0 1rem; font-size: 0.875rem; line-height: 1.5; }
     .muted { color: #94a3b8; font-size: 0.8rem; }
@@ -510,10 +511,10 @@ function renderConsentPage(opts: {
 </head>
 <body>
   <main class="card">
-    <div class="badge">M</div>
-    <h1>Izinkan Akses ke Personal Notes</h1>
+    <div class="badge"><span class="num">76</span>Os</div>
+    <h1>Izinkan Akses ke Osmium</h1>
     <p class="muted">
-      Aplikasi <strong>${escapeHtml(opts.clientName)}</strong> meminta izin untuk mengakses catatan Anda di <strong>MyNotes</strong>.
+      Aplikasi <strong>${escapeHtml(opts.clientName)}</strong> meminta izin untuk mengakses catatan Anda di <strong>Osmium</strong>.
     </p>
     <div class="scope-box">
       <strong>Izin yang diminta:</strong> <code>${escapeHtml(opts.scope || DEFAULT_SCOPE)}</code>

@@ -1801,7 +1801,7 @@ async function handleJsonRpcMessage(
               version: '1.0.0',
             },
             instructions:
-              'Personal Notes (MyNotes) Second Brain MCP server (PARA + Obsidian-style [[Wikilinks]] + Knowledge Graph). Use list_folders, list_notes, search_notes, get_note, get_note_links, get_knowledge_graph, and find_orphan_notes to read and traverse connected notes. Use create_note, update_note, append_to_note, get_daily_note, append_daily_note, and get_recent_daily_notes to capture and organize knowledge. Actively connect related notes using [[Note Title]] or [[Note Title|Alias]] wikilinks (outside code blocks) so the Neural Knowledge Graph stays rich and accurate. All changes sync automatically to the web app with pre-edit revision snapshots for safe rollback.',
+              'Osmium [76 Os] Second Brain MCP server (PARA + Obsidian-style [[Wikilinks]] + Knowledge Graph). Use list_folders, list_notes, search_notes, get_note, get_note_links, get_knowledge_graph, and find_orphan_notes to read and traverse connected notes. Use create_note, update_note, append_to_note, get_daily_note, append_daily_note, and get_recent_daily_notes to capture and organize knowledge. Actively connect related notes using [[Note Title]] or [[Note Title|Alias]] wikilinks (outside code blocks) so the Neural Knowledge Graph stays rich and accurate. All changes sync automatically to the web app with pre-edit revision snapshots for safe rollback.',
           },
         };
       }
