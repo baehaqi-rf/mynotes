@@ -995,7 +995,6 @@ export function App() {
                 onOpenDailyNote={() => void handleOpenDailyNote()}
                 onOpenNeuralMap={() => setNeuralMapOpen(true)}
                 onImportMarkdownFiles={handleImportMarkdownFiles}
-                onExportZip={handleExportZip}
                 onManualSync={() => void syncEngine.syncNow()}
                 onChangeTheme={setTheme}
               />
@@ -1005,21 +1004,21 @@ export function App() {
 
         {/* Right Pane: Editor Header + Writing Canvas */}
         <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
-          <header className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--surface-base)] px-3.5">
-            <div className="flex min-w-0 items-center gap-2">
+          <header className="flex h-12 shrink-0 items-center justify-between gap-1.5 border-b border-[var(--border-subtle)] bg-[var(--surface-base)] px-2.5 sm:gap-2 sm:px-3.5">
+            <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden sm:gap-2">
               <button
                 type="button"
                 onClick={() => setSidebarOpen((prev) => !prev)}
                 title="Toggle sidebar (Ctrl+\)"
                 aria-label="Toggle sidebar"
                 aria-expanded={sidebarOpen}
-                className="rounded-lg p-1.5 text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]"
+                className="shrink-0 rounded-lg p-1.5 text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]"
               >
                 <PanelLeft className="h-4 w-4" />
               </button>
 
               {activeNote && (
-                <div className="flex min-w-0 items-center gap-1.5 text-xs text-[var(--text-secondary)]">
+                <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden text-xs text-[var(--text-secondary)]">
                   <FolderIcon className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
                   <select
                     aria-label="Note folder"
@@ -1030,7 +1029,7 @@ export function App() {
                         e.target.value ? e.target.value : null,
                       )
                     }
-                    className="max-w-52 truncate rounded-md bg-transparent py-1 pr-2 text-xs font-medium text-[var(--text-secondary)] outline-none hover:bg-[var(--surface-hover)]"
+                    className="w-full min-w-0 max-w-56 truncate rounded-md bg-transparent py-1 pr-1 text-xs font-medium text-[var(--text-secondary)] outline-none hover:bg-[var(--surface-hover)]"
                   >
                     <option value="">No Folder</option>
                     {folderSelectOptions.map((opt) => (
@@ -1043,7 +1042,7 @@ export function App() {
               )}
             </div>
 
-            <div className="flex items-center gap-1">
+            <div className="flex shrink-0 items-center gap-0.5 sm:gap-1">
               {activeNote && (
                 <>
                   <button

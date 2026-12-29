@@ -1,32 +1,27 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Archive,
   Brain,
   CalendarDays,
   ChevronDown,
   ChevronRight,
-  Cloud,
-  CloudOff,
   FilePlus2,
   FileText,
   Folder,
   FolderOpen,
   FolderPlus,
   GripVertical,
-  Loader2,
   Monitor,
   Moon,
   MoreVertical,
   Pencil,
   Pin,
-  RefreshCw,
   RotateCcw,
   Search,
-  ShieldAlert,
   Sun,
   Tag,
   Trash2,
   Upload,
+  User,
 } from 'lucide-react';
 import type { LocalFolder, LocalNote } from '@/db/dexie';
 import type { SyncStateSnapshot } from '@/sync/syncEngine';
@@ -79,7 +74,6 @@ interface SidebarProps {
   onOpenDailyNote: () => void;
   onOpenNeuralMap: () => void;
   onImportMarkdownFiles: (files: File[], folderId?: string | null) => void;
-  onExportZip: () => void;
   onManualSync: () => void;
   onChangeTheme: (theme: ThemePreference) => void;
 }
@@ -107,7 +101,6 @@ export function Sidebar({
   onOpenDailyNote,
   onOpenNeuralMap,
   onImportMarkdownFiles,
-  onExportZip,
   onManualSync,
   onChangeTheme,
 }: SidebarProps) {
@@ -1304,99 +1297,87 @@ export function Sidebar({
         </div>
       </div>
 
-      {/* Footer: Sync Status, Backup .zip, Theme */}
-      <div className="border-t border-[var(--border-subtle)] bg-[var(--surface-sidebar)] px-3 py-2.5">
-        <div className="mb-2 flex items-center justify-between text-[11px]">
-          <button
-            type="button"
-            onClick={onManualSync}
-            title={
-              syncState.status === 'error' && syncState.errorMessage
-                ? `Sync error: ${syncState.errorMessage} (click to retry)`
-                : 'Sync now with Cloudflare D1'
-            }
-            className="inline-flex min-w-0 items-center gap-1.5 text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-          >
-            {syncState.status === 'syncing' ? (
-              <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--accent)]" />
-            ) : syncState.status === 'offline' ? (
-              <CloudOff className="h-3.5 w-3.5 shrink-0 text-amber-500" />
-            ) : syncState.status === 'error' ? (
-              <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-red-500" />
-            ) : syncState.status === 'session_expired' || syncState.status === 'conflict' ? (
-              <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-amber-500" />
-            ) : (
-              <Cloud className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
-            )}
-            <span
-              className={`truncate font-medium ${
-                syncState.status === 'error' ? 'text-red-500' : ''
-              }`}
-            >
-              {syncState.status === 'syncing'
-                ? 'Syncing…'
-                : syncState.status === 'offline'
-                  ? `Offline (${syncState.pendingCount} queued)`
-                  : syncState.status === 'error'
-                    ? `Sync failed${syncState.pendingCount > 0 ? ` (${syncState.pendingCount})` : ''}`
-                    : syncState.status === 'session_expired'
-                      ? 'Session expired'
-                      : syncState.status === 'conflict'
-                        ? 'Conflict pending'
-                        : syncState.pendingCount > 0
-                          ? `Saving (${syncState.pendingCount})…`
-                          : 'Synced'}
-            </span>
-          </button>
-
-          <button
-            type="button"
-            onClick={onManualSync}
-            aria-label="Force sync now"
-            className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]"
-          >
-            <RefreshCw className="h-3 w-3" />
-          </button>
-        </div>
+      {/* Footer: Signed-In User Account & Theme */}
+      <div className="border-t border-[var(--border-subtle)] bg-[var(--surface-sidebar)] px-3 py-2">
         {syncState.status === 'error' && syncState.errorMessage && (
           <p
             role="alert"
-            className="mb-2 truncate rounded bg-red-500/10 px-2 py-1 text-[10px] font-medium text-red-500"
+            className="mb-1.5 truncate rounded bg-red-500/10 px-2 py-1 text-[10px] font-medium text-red-500"
             title={syncState.errorMessage}
           >
             {syncState.errorMessage}
           </p>
         )}
 
-        <div className="flex items-center justify-between gap-1">
-          <button
-            type="button"
-            onClick={onExportZip}
-            title="Export all workspace notes to .zip"
-            className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]"
-          >
-            <Archive className="h-3.5 w-3.5" />
-            <span>Backup .zip</span>
-          </button>
+        {(() => {
+          const email = syncState.userEmail?.trim() || '';
+          const displayName = email ? email.split('@')[0] : 'Personal Account';
+          const initial = email ? email[0].toUpperCase() : '';
+          const dotColor =
+            syncState.status === 'error'
+              ? 'bg-red-500'
+              : syncState.status === 'offline' ||
+                  syncState.status === 'session_expired' ||
+                  syncState.status === 'conflict'
+                ? 'bg-amber-500'
+                : syncState.status === 'syncing' || syncState.pendingCount > 0
+                  ? 'bg-[var(--accent)] animate-pulse'
+                  : 'bg-emerald-500';
+          const syncTooltip =
+            syncState.status === 'error' && syncState.errorMessage
+              ? `Sync error: ${syncState.errorMessage} (klik untuk coba lagi)`
+              : syncState.status === 'offline'
+                ? `Offline (${syncState.pendingCount} tertunda)`
+                : syncState.status === 'syncing' || syncState.pendingCount > 0
+                  ? 'Menyinkronkan ke Cloudflare D1…'
+                  : `${email || 'Akun aktif'} · Terhubung (klik untuk sinkronisasi manual)`;
 
-          <div className="flex items-center gap-1">
-            <button
-              type="button"
-              onClick={() => onChangeTheme(nextTheme)}
-              title={`Theme: ${theme} (click to switch to ${nextTheme})`}
-              aria-label={`Switch theme (current: ${theme})`}
-              className="rounded-md p-1.5 text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]"
-            >
-              {theme === 'system' ? (
-                <Monitor className="h-3.5 w-3.5" />
-              ) : theme === 'light' ? (
-                <Sun className="h-3.5 w-3.5" />
-              ) : (
-                <Moon className="h-3.5 w-3.5" />
-              )}
-            </button>
-          </div>
-        </div>
+          return (
+            <div className="flex items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={onManualSync}
+                title={syncTooltip}
+                aria-label={syncTooltip}
+                className="flex min-w-0 flex-1 items-center gap-2 rounded-lg px-1 py-1 text-left transition-colors hover:bg-[var(--surface-hover)]"
+              >
+                <span className="relative flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-[var(--accent)]/15 text-xs font-semibold text-[var(--accent)]">
+                  {initial || <User className="h-3.5 w-3.5" />}
+                  <span
+                    aria-hidden="true"
+                    className={`absolute -right-0.5 -bottom-0.5 h-2.5 w-2.5 rounded-full ring-2 ring-[var(--surface-sidebar)] ${dotColor}`}
+                  />
+                </span>
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate text-xs font-semibold text-[var(--text-primary)]">
+                    {displayName}
+                  </span>
+                  {email && (
+                    <span className="block truncate text-[10px] text-[var(--text-muted)]">
+                      {email}
+                    </span>
+                  )}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => onChangeTheme(nextTheme)}
+                title={`Theme: ${theme} (click to switch to ${nextTheme})`}
+                aria-label={`Switch theme (current: ${theme})`}
+                className="shrink-0 rounded-md p-1.5 text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]"
+              >
+                {theme === 'system' ? (
+                  <Monitor className="h-3.5 w-3.5" />
+                ) : theme === 'light' ? (
+                  <Sun className="h-3.5 w-3.5" />
+                ) : (
+                  <Moon className="h-3.5 w-3.5" />
+                )}
+              </button>
+            </div>
+          );
+        })()}
       </div>
 
       {/* Floating Three-Dot Action Menu (fixed to avoid overflow clipping on scrollable lists) */}

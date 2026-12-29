@@ -238,6 +238,19 @@ class SyncEngine {
 
     this.setState({ hydrated: true });
     await this.syncNow();
+    if (!this.state.userEmail && navigator.onLine && this.state.status !== 'session_expired') {
+      void apiClient
+        .checkHealth()
+        .then(async (health) => {
+          if (health.user_email) {
+            await setSyncMetaString('user_email', health.user_email);
+            this.setState({ userEmail: health.user_email });
+          }
+        })
+        .catch(() => {
+          // Non-critical metadata lookup
+        });
+    }
   }
 
   /**
