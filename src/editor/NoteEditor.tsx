@@ -14,6 +14,8 @@ import type { JSONContent } from '@tiptap/core';
 import {
   Bold,
   CheckSquare,
+  ChevronsLeft,
+  ChevronsRight,
   Code2,
   Columns3,
   Copy,
@@ -48,6 +50,7 @@ import { ShikiCodeBlock } from '@/editor/CodeBlockNode';
 import { DataGridNode } from '@/editor/DataGridNode';
 import { ExcelAndMediaExtension } from '@/editor/ExcelAndMediaPlugin';
 import { PendingAwareImage } from '@/editor/PendingImageNode';
+import { ScrollbarGuardExtension } from '@/editor/ScrollbarGuardExtension';
 import { SlashCommandOverlay } from '@/editor/SlashCommandMenu';
 import {
   WikiLinkNode,
@@ -284,6 +287,7 @@ export function NoteEditor({
 
   const editor = useEditor({
     extensions: [
+      ScrollbarGuardExtension,
       StarterKit.configure({
         codeBlock: false,
         heading: { levels: [1, 2, 3] },
@@ -957,6 +961,41 @@ export function NoteEditor({
             className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]"
           >
             Toggle Header
+          </button>
+          <div className="mx-1 h-4 w-px bg-[var(--border-subtle)]" />
+          <button
+            type="button"
+            title="Scroll to first column"
+            onClick={() => {
+              const { $from } = editor.state.selection;
+              const domAt = editor.view.domAtPos($from.pos);
+              const base =
+                domAt.node instanceof HTMLElement ? domAt.node : domAt.node.parentElement;
+              const wrapper = base?.closest('.tableWrapper') as HTMLElement | null;
+              wrapper?.scrollTo({ left: 0, behavior: 'smooth' });
+            }}
+            className="inline-flex items-center gap-0.5 rounded-md px-1.5 py-1 text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]"
+          >
+            <ChevronsLeft className="h-3.5 w-3.5" />
+            <span className="hidden sm:inline">Start</span>
+          </button>
+          <button
+            type="button"
+            title="Scroll to last column"
+            onClick={() => {
+              const { $from } = editor.state.selection;
+              const domAt = editor.view.domAtPos($from.pos);
+              const base =
+                domAt.node instanceof HTMLElement ? domAt.node : domAt.node.parentElement;
+              const wrapper = base?.closest('.tableWrapper') as HTMLElement | null;
+              if (wrapper) {
+                wrapper.scrollTo({ left: wrapper.scrollWidth, behavior: 'smooth' });
+              }
+            }}
+            className="inline-flex items-center gap-0.5 rounded-md px-1.5 py-1 text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]"
+          >
+            <span className="hidden sm:inline">End</span>
+            <ChevronsRight className="h-3.5 w-3.5" />
           </button>
           <div className="mx-1 h-4 w-px bg-[var(--border-subtle)]" />
           <button
