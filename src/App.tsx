@@ -963,6 +963,53 @@ export function App() {
         </div>
       )}
 
+      {/* Isolated Blocked Attachment Banner (text notes still sync normally) */}
+      {syncState.blockedAttachmentCount > 0 &&
+        syncState.status !== 'session_expired' &&
+        syncState.status !== 'error' && (
+          <div
+            role="status"
+            className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-500/30 bg-amber-500/12 px-4 py-2 text-xs font-medium text-amber-800 dark:text-amber-200"
+          >
+            <span className="flex min-w-0 items-center gap-2">
+              <AlertTriangle className="h-4 w-4 shrink-0 text-amber-500" />
+              <span className="truncate">
+                Teks catatan sudah tersinkron. {syncState.blockedAttachmentCount} gambar lampiran
+                {syncState.blockedAttachmentNoteTitles.length > 0
+                  ? ` (${syncState.blockedAttachmentNoteTitles.slice(0, 2).join(', ')})`
+                  : ''}{' '}
+                ditolak upload oleh proxy jaringan (HTTP 403) — tersimpan lokal.
+              </span>
+            </span>
+            <div className="flex shrink-0 items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  void syncEngine.syncNow();
+                }}
+                className="inline-flex items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/15 px-2.5 py-1 text-xs font-semibold hover:bg-amber-500/25"
+              >
+                <RefreshCw className="h-3 w-3" />
+                Coba Upload
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  void syncEngine.discardPendingAttachments().then((removed) => {
+                    if (removed > 0) {
+                      showToast(`Antrean ${removed} gambar lampiran dibersihkan`);
+                    }
+                  });
+                }}
+                className="inline-flex items-center gap-1 rounded-md bg-amber-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-amber-700"
+              >
+                <Trash2 className="h-3 w-3" />
+                Hapus Antrean Gambar
+              </button>
+            </div>
+          </div>
+        )}
+
       {/* Main 2-Pane Workspace (Overlay drawer on < md screens, persistent 2-pane on >= md) */}
       <div className="relative flex min-h-0 flex-1 overflow-hidden">
         {sidebarOpen && (

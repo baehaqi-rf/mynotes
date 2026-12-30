@@ -1,5 +1,6 @@
 import { db } from '@/db/dexie';
-import { apiClient, SessionExpiredError } from '@/sync/apiClient';
+import { ApiError, apiClient, SessionExpiredError } from '@/sync/apiClient';
+import { syncEngine } from '@/sync/syncEngine';
 
 const MAX_IMAGE_DIMENSION = 2048;
 const WEBP_QUALITY = 0.84;
@@ -95,6 +96,7 @@ export async function uploadOrQueueImage(
   const baseName = originalName.replace(/\.[^/.]+$/, '') || 'image';
   const fileName = `${baseName}.${ext}`;
 
+  let blockedError: string | null = null;
   if (navigator.onLine) {
     try {
       const uploaded = await apiClient.uploadAttachment(noteId, compressed, fileName);
@@ -102,6 +104,8 @@ export async function uploadOrQueueImage(
     } catch (err) {
       if (err instanceof SessionExpiredError) {
         // Queue locally so draft is never lost when session expired
+      } else if (err instanceof ApiError && err.status === 403) {
+        blockedError = err.message;
       }
     }
   }
@@ -115,6 +119,12 @@ export async function uploadOrQueueImage(
     blob: compressed,
     created_at: Date.now(),
   });
+
+  if (blockedError) {
+    syncEngine.markAttachmentBlocked(blobId, blockedError);
+  } else {
+    void syncEngine.refreshPendingCount();
+  }
 
   const previewUrl = URL.createObjectURL(compressed);
   pendingBlobPreviewUrls.set(blobId, previewUrl);

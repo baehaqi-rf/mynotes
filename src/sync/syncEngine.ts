@@ -36,6 +36,9 @@ export interface ActiveConflict {
 export interface SyncStateSnapshot {
   status: SyncStatus;
   pendingCount: number;
+  blockedAttachmentCount: number;
+  blockedAttachmentNoteTitles: string[];
+  blockedAttachmentError: string | null;
   lastSyncedAt: number | null;
   userEmail: string;
   conflict: ActiveConflict | null;
@@ -48,10 +51,71 @@ const BACKGROUND_PULL_INTERVAL_MS = 25_000;
 const STALE_PULL_THRESHOLD_MS = 4_000;
 const FLUSH_LOCK_NAME = 'osmium-sync-flush';
 
+export function stripPendingBlobsFromContent(
+  contentMd: string,
+  contentJson: string,
+  blobIds: ReadonlySet<string>,
+): { contentMd: string; contentJson: string; changed: boolean } {
+  if (blobIds.size === 0) {
+    return { contentMd, contentJson, changed: false };
+  }
+
+  let nextMd = contentMd;
+  for (const id of blobIds) {
+    const escaped = id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    nextMd = nextMd.replace(new RegExp(`!\\[[^\\]]*\\]\\(pending-blob://${escaped}\\)\\n?`, 'g'), '');
+    nextMd = nextMd.split(`pending-blob://${id}`).join('');
+  }
+
+  let nextJson = contentJson;
+  if (contentJson && contentJson !== '{}') {
+    try {
+      const parsed = JSON.parse(contentJson) as unknown;
+      const filterNode = (node: unknown): unknown => {
+        if (!node || typeof node !== 'object') return node;
+        if (Array.isArray(node)) {
+          return node.map(filterNode).filter((n) => n !== null);
+        }
+        const rec = node as Record<string, unknown>;
+        if (rec.type === 'image' && rec.attrs && typeof rec.attrs === 'object') {
+          const src = (rec.attrs as Record<string, unknown>).src;
+          if (typeof src === 'string' && src.startsWith('pending-blob://')) {
+            const id = src.slice('pending-blob://'.length);
+            if (blobIds.has(id)) {
+              return null;
+            }
+          }
+        }
+        if (Array.isArray(rec.content)) {
+          return {
+            ...rec,
+            content: rec.content.map(filterNode).filter((n) => n !== null),
+          };
+        }
+        return rec;
+      };
+      const cleaned = filterNode(parsed);
+      nextJson = JSON.stringify(cleaned);
+    } catch {
+      // Fall back to empty JSON so Tiptap re-hydrates cleanly from cleaned Markdown
+      nextJson = '{}';
+    }
+  }
+
+  return {
+    contentMd: nextMd,
+    contentJson: nextJson,
+    changed: nextMd !== contentMd || nextJson !== contentJson,
+  };
+}
+
 class SyncEngine {
   private state: SyncStateSnapshot = {
     status: typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'idle',
     pendingCount: 0,
+    blockedAttachmentCount: 0,
+    blockedAttachmentNoteTitles: [],
+    blockedAttachmentError: null,
     lastSyncedAt: null,
     userEmail: '',
     conflict: null,
@@ -67,6 +131,8 @@ class SyncEngine {
   private isPulling = false;
   private started = false;
   private inFlightCreateIds = new Set<string>();
+  private blockedBlobIds = new Set<string>();
+  private lastBlockedBlobError: string | null = null;
   private unsubBroadcast: (() => void) | null = null;
 
   subscribe(listener: (state: SyncStateSnapshot) => void): () => void {
@@ -89,11 +155,44 @@ class SyncEngine {
   }
 
   async refreshPendingCount() {
-    const [outboxCount, blobCount] = await Promise.all([
+    const [outboxCount, blobs] = await Promise.all([
       db.outbox.count(),
-      db.pending_blobs.count(),
+      db.pending_blobs.toArray(),
     ]);
-    this.setState({ pendingCount: outboxCount + blobCount });
+
+    const existingBlobIds = new Set(blobs.map((b) => b.id));
+    for (const id of Array.from(this.blockedBlobIds)) {
+      if (!existingBlobIds.has(id)) {
+        this.blockedBlobIds.delete(id);
+      }
+    }
+
+    const blockedBlobs = blobs.filter((b) => this.blockedBlobIds.has(b.id));
+    const titles: string[] = [];
+    if (blockedBlobs.length > 0) {
+      const seenNoteIds = new Set<string>();
+      for (const blob of blockedBlobs) {
+        if (seenNoteIds.has(blob.note_id)) continue;
+        seenNoteIds.add(blob.note_id);
+        const note = await db.notes.get(blob.note_id);
+        titles.push(note?.title?.trim() || 'Untitled');
+      }
+    } else {
+      this.lastBlockedBlobError = null;
+    }
+
+    this.setState({
+      pendingCount: outboxCount + blobs.length,
+      blockedAttachmentCount: blockedBlobs.length,
+      blockedAttachmentNoteTitles: titles,
+      blockedAttachmentError: blockedBlobs.length > 0 ? this.lastBlockedBlobError : null,
+    });
+  }
+
+  markAttachmentBlocked(blobId: string, errorMessage: string) {
+    this.blockedBlobIds.add(blobId);
+    this.lastBlockedBlobError = errorMessage;
+    void this.refreshPendingCount();
   }
 
   async start() {
@@ -194,6 +293,8 @@ class SyncEngine {
   }
 
   private handleOnline = () => {
+    this.blockedBlobIds.clear();
+    this.lastBlockedBlobError = null;
     if (this.state.status === 'offline' || this.state.status === 'error') {
       this.setState({ status: 'idle', errorMessage: null });
     }
@@ -362,6 +463,8 @@ class SyncEngine {
       this.setState({ status: 'offline' });
       return;
     }
+    this.blockedBlobIds.clear();
+    this.lastBlockedBlobError = null;
     if (this.state.status === 'session_expired') {
       try {
         const health = await apiClient.checkHealth();
@@ -702,8 +805,8 @@ class SyncEngine {
 
   /**
    * Flush offline image blobs to R2 and replace `pending-blob://<id>` references inside notes.
-   * Ensures an update outbox entry exists so the server receives the final R2 URL.
-   * Skips blobs whose parent note still has a pending `create` in outbox and isolates ApiError per blob.
+   * Auto-prunes orphaned blobs whose note was deleted or no longer references the placeholder,
+   * and isolates HTTP 403 proxy upload rejections so text notes continue syncing cleanly.
    */
   private async flushPendingBlobs(): Promise<{
     hadFatalError: boolean;
@@ -713,9 +816,27 @@ class SyncEngine {
     const blobs = await db.pending_blobs.orderBy('created_at').toArray();
 
     for (const item of blobs) {
+      const placeholder = `pending-blob://${item.id}`;
       const noteExists = await db.notes.get(item.note_id);
-      if (!noteExists) {
+      if (!noteExists || noteExists.deleted_at !== null) {
         await db.pending_blobs.delete(item.id);
+        this.blockedBlobIds.delete(item.id);
+        continue;
+      }
+
+      if (
+        noteExists.is_content_loaded &&
+        !noteExists.content_json.includes(placeholder) &&
+        !noteExists.content_md.includes(placeholder)
+      ) {
+        // Blob placeholder was already removed from the note — prune stale local blob
+        await db.pending_blobs.delete(item.id);
+        this.blockedBlobIds.delete(item.id);
+        continue;
+      }
+
+      if (this.blockedBlobIds.has(item.id)) {
+        // Already rejected with HTTP 403 by network proxy in this session — avoid spamming on every keystroke
         continue;
       }
 
@@ -730,7 +851,6 @@ class SyncEngine {
 
       try {
         const uploaded = await apiClient.uploadAttachment(item.note_id, item.blob, item.file_name);
-        const placeholder = `pending-blob://${item.id}`;
 
         await db.transaction('rw', [db.notes, db.outbox, db.pending_blobs], async () => {
           const note = await db.notes.get(item.note_id);
@@ -779,6 +899,7 @@ class SyncEngine {
                     is_pinned: note.is_pinned,
                     version: note.version,
                   },
+                  base: createOutboxNoteBase(note),
                   created_at: createdAt,
                 });
               }
@@ -786,12 +907,19 @@ class SyncEngine {
           }
           await db.pending_blobs.delete(item.id);
         });
+        this.blockedBlobIds.delete(item.id);
       } catch (err) {
         if (err instanceof SessionExpiredError) {
           this.handleSyncError(err);
           return { hadFatalError: true, firstError: err.message };
         }
         if (err instanceof ApiError) {
+          if (err.status === 403) {
+            // Isolate proxy/DLP attachment upload rejection from text note sync
+            this.blockedBlobIds.add(item.id);
+            this.lastBlockedBlobError = err.message;
+            continue;
+          }
           firstError ??= err.message;
           continue;
         }
@@ -804,6 +932,67 @@ class SyncEngine {
     }
 
     return { hadFatalError: false, firstError };
+  }
+
+  /**
+   * Discards stuck local pending image uploads (e.g. when the current network proxy
+   * blocks multipart file uploads with HTTP 403) and removes their broken `pending-blob://`
+   * placeholders from the affected notes cleanly.
+   */
+  async discardPendingAttachments(): Promise<number> {
+    const blobs = await db.pending_blobs.toArray();
+    if (blobs.length === 0) {
+      this.blockedBlobIds.clear();
+      this.lastBlockedBlobError = null;
+      await this.refreshPendingCount();
+      return 0;
+    }
+
+    const byNote = new Map<string, Set<string>>();
+    for (const blob of blobs) {
+      let set = byNote.get(blob.note_id);
+      if (!set) {
+        set = new Set<string>();
+        byNote.set(blob.note_id, set);
+      }
+      set.add(blob.id);
+    }
+
+    const updatedNoteIds: string[] = [];
+    await db.transaction('rw', [db.notes, db.outbox, db.pending_blobs], async () => {
+      await db.pending_blobs.clear();
+
+      for (const [noteId, blobIds] of byNote.entries()) {
+        const note = await db.notes.get(noteId);
+        if (!note || !note.is_content_loaded) continue;
+        const cleaned = stripPendingBlobsFromContent(note.content_md, note.content_json, blobIds);
+        if (!cleaned.changed) continue;
+
+        const nextNote: LocalNote = {
+          ...note,
+          content_md: cleaned.contentMd,
+          content_json: cleaned.contentJson,
+          updated_at: Date.now(),
+        };
+        await db.notes.put(nextNote);
+        await this.upsertNoteOutboxInTx(nextNote, 'update', note);
+        updatedNoteIds.push(noteId);
+      }
+    });
+
+    this.blockedBlobIds.clear();
+    this.lastBlockedBlobError = null;
+    if (this.state.status === 'error' && this.state.errorMessage?.includes('/api/attachments')) {
+      this.setState({ status: 'idle', errorMessage: null });
+    }
+    for (const noteId of updatedNoteIds) {
+      broadcastSyncEvent({ type: 'note_changed', noteId });
+    }
+    await this.refreshPendingCount();
+    if (updatedNoteIds.length > 0 && navigator.onLine) {
+      void this.flushOutbox();
+    }
+    return blobs.length;
   }
 
   /**
@@ -905,11 +1094,12 @@ class SyncEngine {
     if (this.isFlushing || !navigator.onLine) return;
     if (this.state.status === 'session_expired') return;
 
-    const [outboxCount, blobCount] = await Promise.all([
+    const [outboxCount, blobs] = await Promise.all([
       db.outbox.count(),
-      db.pending_blobs.count(),
+      db.pending_blobs.toArray(),
     ]);
-    if (outboxCount === 0 && blobCount === 0) return;
+    const actionableBlobs = blobs.filter((b) => !this.blockedBlobIds.has(b.id));
+    if (outboxCount === 0 && actionableBlobs.length === 0) return;
 
     this.isFlushing = true;
     this.setState({ status: 'syncing', errorMessage: null });
