@@ -147,4 +147,91 @@ describe('excelPasteParser', () => {
 
     editor.destroy();
   });
+
+  it('keeps cells under vertically merged Excel rows (rowspan) locked to their true columns in DataGrid (> 250 rows)', () => {
+    // Reproduces Deskripsi TM structure: cols 1..6 vertically merged across 4 rows, cols 7..8 hold Nilai & Penjelasan
+    const bodyRows: string[] = [
+      '<tr><th colspan="2">Komponen Penilaian</th><th>Deskripsi</th><th>WOW</th><th>Kriteria</th><th>Bobot</th><th>Nilai</th><th>Penjelasan</th></tr>',
+      '<tr><td rowspan="4">1</td><td rowspan="4">Greeting lengkap</td><td rowspan="4">New Call:<br>• Salam<br>• Nama</td><td rowspan="4">Warm</td><td rowspan="4">NCE</td><td rowspan="4">2,50%</td><td>N/A</td><td>Tidak dapat diamati</td></tr>',
+      '<tr><td>0</td><td>Tidak melakukan greeting</td></tr>',
+      '<tr><td>1</td><td>Greeting kurang lengkap</td></tr>',
+      '<tr><td>2</td><td>Greeting lengkap sempurna</td></tr>',
+    ];
+    for (let i = 0; i < TABLE_ROW_THRESHOLD; i++) {
+      bodyRows.push(`<tr><td>${i + 2}</td><td>Item ${i}</td><td>Desc</td><td>W</td><td>NCE</td><td>1%</td><td>2</td><td>OK</td></tr>`);
+    }
+    const html = `<table><tbody>${bodyRows.join('')}</tbody></table>`;
+
+    const parsed = parseClipboardTable(html, '');
+    expect(parsed?.kind).toBe('data-grid');
+    if (parsed?.kind === 'data-grid') {
+      expect(parsed.columns).toEqual([
+        'Komponen Penilaian',
+        'Col 2',
+        'Deskripsi',
+        'WOW',
+        'Kriteria',
+        'Bobot',
+        'Nilai',
+        'Penjelasan',
+      ]);
+      // Row 0 of body: full 8 cols, with preserved \n inside Deskripsi
+      expect(parsed.rows[0][0]).toBe('1');
+      expect(parsed.rows[0][2]).toBe('New Call:\n• Salam\n• Nama');
+      expect(parsed.rows[0][6]).toBe('N/A');
+      expect(parsed.rows[0][7]).toBe('Tidak dapat diamati');
+
+      // Rows 1..3 beneath rowspan=4: cols 0..5 MUST stay empty while Nilai & Penjelasan stay at cols 6 & 7!
+      expect(parsed.rows[1]).toEqual(['', '', '', '', '', '', '0', 'Tidak melakukan greeting']);
+      expect(parsed.rows[2]).toEqual(['', '', '', '', '', '', '1', 'Greeting kurang lengkap']);
+      expect(parsed.rows[3]).toEqual(['', '', '', '', '', '', '2', 'Greeting lengkap sempurna']);
+    }
+  });
+
+  it('keeps <= 250-row Excel merged tables as interactive Tiptap tables with exact rowspan, colspan, hidden-track stripping, and colwidth', () => {
+    const excelHtml = `
+      <table>
+        <colgroup>
+          <col width="48" />
+          <col style="width:180pt" />
+          <col style="display:none;width:0px" />
+          <col width="64" />
+        </colgroup>
+        <tbody>
+          <tr>
+            <td rowspan="3">1</td>
+            <td rowspan="3">New Call:<br><b>• Salam</b></td>
+            <td>HIDDEN_COL_VAL</td>
+            <td>N/A</td>
+          </tr>
+          <tr style="display:none">
+            <td>HIDDEN_ROW_COL</td>
+            <td>HIDDEN_VAL</td>
+          </tr>
+          <tr>
+            <td>HIDDEN_COL_VAL_2</td>
+            <td>2</td>
+          </tr>
+        </tbody>
+      </table>
+    `;
+
+    const parsed = parseClipboardTable(excelHtml, '');
+    expect(parsed?.kind).toBe('tiptap-table');
+    if (parsed?.kind === 'tiptap-table') {
+      // Hidden row and hidden column removed -> 2 visible rows x 3 visible cols
+      expect(parsed.rowCount).toBe(2);
+      expect(parsed.colCount).toBe(3);
+      expect(parsed.sanitizedHtml).not.toContain('HIDDEN_COL_VAL');
+      expect(parsed.sanitizedHtml).not.toContain('HIDDEN_VAL');
+      // rowspan shrunk from 3 -> 2 because middle row was hidden!
+      expect(parsed.sanitizedHtml).toContain('rowspan="2"');
+      // Column widths preserved (48 clamped to 56, 180pt -> 240px, 64px)
+      expect(parsed.sanitizedHtml).toContain('colwidth="56"');
+      expect(parsed.sanitizedHtml).toContain('colwidth="240"');
+      expect(parsed.sanitizedHtml).toContain('colwidth="64"');
+      // Line break <br> and <b> preserved safely
+      expect(parsed.sanitizedHtml).toContain('New Call:<br><b>• Salam</b>');
+    }
+  });
 });

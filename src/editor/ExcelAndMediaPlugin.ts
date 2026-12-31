@@ -1,6 +1,10 @@
 import { Extension } from '@tiptap/core';
 import { Plugin, PluginKey } from '@tiptap/pm/state';
-import { parseClipboardTable, sanitizePastedDocumentHtml } from '@/editor/excelPasteParser';
+import {
+  TABLE_ROW_THRESHOLD,
+  parseClipboardTable,
+  sanitizePastedDocumentHtml,
+} from '@/editor/excelPasteParser';
 import { dataUriToBlob, uploadOrQueueImage } from '@/sync/imageUpload';
 
 export interface ExcelAndMediaOptions {
@@ -207,7 +211,7 @@ export const ExcelAndMediaExtension = Extension.create<ExcelAndMediaOptions>({
                   ])
                   .run();
                 options.onToast?.(
-                  `Large table (${parsedTable.rowCount} rows > 50) converted to 60 FPS Virtualized Data Grid`,
+                  `Large table (${parsedTable.rowCount} rows > ${TABLE_ROW_THRESHOLD}) converted to 60 FPS Virtualized Data Grid`,
                 );
               } else {
                 editor.chain().focus().insertContent(parsedTable.sanitizedHtml).run();

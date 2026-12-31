@@ -19,10 +19,13 @@ import {
   Pencil,
   Plus,
   Search,
+  Table as TableIcon,
   Table2,
   Trash2,
+  WrapText,
   X,
 } from 'lucide-react';
+import { TABLE_ROW_THRESHOLD, matrixToTiptapTableHtml } from '@/editor/excelPasteParser';
 import { tableToCsv, tableToMarkdown } from '@/editor/markdownSerializer';
 
 interface IndexedRow {
@@ -30,16 +33,29 @@ interface IndexedRow {
   cells: string[];
 }
 
-export function DataGridView({ node, updateAttributes, deleteNode, extension }: NodeViewProps) {
+export function DataGridView({
+  node,
+  updateAttributes,
+  deleteNode,
+  extension,
+  editor,
+  getPos,
+}: NodeViewProps) {
   const columns: string[] = Array.isArray(node.attrs.columns)
     ? (node.attrs.columns as string[])
     : ['Column 1', 'Column 2', 'Column 3'];
   const rows: string[][] = Array.isArray(node.attrs.rows) ? (node.attrs.rows as string[][]) : [];
   const title: string = typeof node.attrs.title === 'string' ? node.attrs.title : 'Data Grid';
 
+  const hasMultilineOrLongCell = useMemo(
+    () => rows.some((r) => r.some((c) => typeof c === 'string' && (c.includes('\n') || c.length > 80))),
+    [rows],
+  );
+
   const [globalFilter, setGlobalFilter] = useState('');
   const [sorting, setSorting] = useState<SortingState>([]);
   const [copiedMd, setCopiedMd] = useState(false);
+  const [wrapCells, setWrapCells] = useState(hasMultilineOrLongCell);
   const [editingCell, setEditingCell] = useState<{ rowIdx: number; colIdx: number } | null>(null);
   const [editValue, setEditValue] = useState('');
   const [editingHeaderCol, setEditingHeaderCol] = useState<number | null>(null);
@@ -102,6 +118,21 @@ export function DataGridView({ node, updateAttributes, deleteNode, extension }: 
     if (editingHeaderCol === colIdx) setEditingHeaderCol(null);
   };
 
+  const handleConvertToTable = () => {
+    if (typeof getPos !== 'function') return;
+    const pos = getPos();
+    if (typeof pos !== 'number') return;
+    const html = matrixToTiptapTableHtml([columns, ...rows]);
+    if (!html) return;
+    editor
+      .chain()
+      .focus()
+      .deleteRange({ from: pos, to: pos + node.nodeSize })
+      .insertContentAt(pos, html)
+      .run();
+    onToast?.('Converted Data Grid to interactive table');
+  };
+
   const columnHelper = createColumnHelper<IndexedRow>();
 
   const tableColumns = useMemo(
@@ -143,6 +174,45 @@ export function DataGridView({ node, updateAttributes, deleteNode, extension }: 
               editingCell?.rowIdx === rowIdx && editingCell?.colIdx === colIdx;
 
             if (isEditing) {
+              const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement | HTMLTextAreaElement>) => {
+                e.stopPropagation();
+                if (e.key === 'Enter' && !e.shiftKey) {
+                  e.preventDefault();
+                  commitCellEdit(rowIdx, colIdx, editValue);
+                  if (rowIdx + 1 < rows.length) {
+                    startCellEdit(rowIdx + 1, colIdx);
+                  }
+                } else if (e.key === 'Tab') {
+                  e.preventDefault();
+                  commitCellEdit(rowIdx, colIdx, editValue);
+                  const nextCol = e.shiftKey ? colIdx - 1 : colIdx + 1;
+                  if (nextCol >= 0 && nextCol < columns.length) {
+                    startCellEdit(rowIdx, nextCol);
+                  } else if (!e.shiftKey && rowIdx + 1 < rows.length) {
+                    startCellEdit(rowIdx + 1, 0);
+                  } else if (e.shiftKey && rowIdx - 1 >= 0) {
+                    startCellEdit(rowIdx - 1, columns.length - 1);
+                  }
+                } else if (e.key === 'Escape') {
+                  e.preventDefault();
+                  setEditingCell(null);
+                }
+              };
+
+              if (wrapCells || editValue.includes('\n')) {
+                return (
+                  <textarea
+                    autoFocus
+                    rows={Math.min(6, Math.max(2, editValue.split('\n').length))}
+                    value={editValue}
+                    onChange={(e) => setEditValue(e.target.value)}
+                    onBlur={() => commitCellEdit(rowIdx, colIdx, editValue)}
+                    onKeyDown={handleKeyDown}
+                    className="w-full resize-y rounded bg-[var(--surface-base)] px-1.5 py-1 font-mono text-xs leading-relaxed text-[var(--text-primary)] outline-2 outline-[var(--accent)]"
+                  />
+                );
+              }
+
               return (
                 <input
                   type="text"
@@ -150,30 +220,7 @@ export function DataGridView({ node, updateAttributes, deleteNode, extension }: 
                   value={editValue}
                   onChange={(e) => setEditValue(e.target.value)}
                   onBlur={() => commitCellEdit(rowIdx, colIdx, editValue)}
-                  onKeyDown={(e) => {
-                    e.stopPropagation();
-                    if (e.key === 'Enter') {
-                      e.preventDefault();
-                      commitCellEdit(rowIdx, colIdx, editValue);
-                      if (rowIdx + 1 < rows.length) {
-                        startCellEdit(rowIdx + 1, colIdx);
-                      }
-                    } else if (e.key === 'Tab') {
-                      e.preventDefault();
-                      commitCellEdit(rowIdx, colIdx, editValue);
-                      const nextCol = e.shiftKey ? colIdx - 1 : colIdx + 1;
-                      if (nextCol >= 0 && nextCol < columns.length) {
-                        startCellEdit(rowIdx, nextCol);
-                      } else if (!e.shiftKey && rowIdx + 1 < rows.length) {
-                        startCellEdit(rowIdx + 1, 0);
-                      } else if (e.shiftKey && rowIdx - 1 >= 0) {
-                        startCellEdit(rowIdx - 1, columns.length - 1);
-                      }
-                    } else if (e.key === 'Escape') {
-                      e.preventDefault();
-                      setEditingCell(null);
-                    }
-                  }}
+                  onKeyDown={handleKeyDown}
                   className="w-full rounded bg-[var(--surface-base)] px-1.5 py-0.5 font-mono text-xs text-[var(--text-primary)] outline-2 outline-[var(--accent)]"
                 />
               );
@@ -187,12 +234,16 @@ export function DataGridView({ node, updateAttributes, deleteNode, extension }: 
                   startCellEdit(rowIdx, colIdx);
                 }}
                 title={value || 'Click to edit cell'}
-                className="flex min-h-[24px] w-full cursor-text items-center truncate rounded px-1 py-0.5 text-left font-mono text-xs text-[var(--text-primary)] hover:bg-[var(--surface-active)]/50 focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
+                className={`flex min-h-[24px] w-full cursor-text rounded px-1 py-0.5 text-left font-mono text-xs text-[var(--text-primary)] hover:bg-[var(--surface-active)]/50 focus-visible:outline-2 focus-visible:outline-[var(--accent)] ${
+                  wrapCells ? 'items-start whitespace-pre-wrap break-words leading-relaxed' : 'items-center truncate'
+                }`}
               >
                 {value ? (
-                  <span className="truncate">{value}</span>
+                  <span className={wrapCells ? 'whitespace-pre-wrap break-words' : 'truncate'}>
+                    {value}
+                  </span>
                 ) : (
-                  <span className="text-[var(--text-muted)]/40 select-none">Empty</span>
+                  <span className="text-[var(--text-muted)]/35 select-none">—</span>
                 )}
               </button>
             );
@@ -201,7 +252,7 @@ export function DataGridView({ node, updateAttributes, deleteNode, extension }: 
       ),
     ],
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [columns, editValue, editingCell, rows],
+    [columns, editValue, editingCell, rows, wrapCells],
   );
 
   const table = useReactTable({
@@ -227,7 +278,7 @@ export function DataGridView({ node, updateAttributes, deleteNode, extension }: 
   const rowVirtualizer = useVirtualizer({
     count: tableRows.length,
     getScrollElement: () => scrollContainerRef.current,
-    estimateSize: () => 36,
+    estimateSize: () => (wrapCells ? 52 : 36),
     overscan: 12,
   });
 
@@ -323,6 +374,33 @@ export function DataGridView({ node, updateAttributes, deleteNode, extension }: 
 
           <button
             type="button"
+            onClick={() => setWrapCells((prev) => !prev)}
+            title="Toggle multiline cell wrap"
+            aria-pressed={wrapCells}
+            className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-medium transition-colors ${
+              wrapCells
+                ? 'border-[var(--accent)]/50 bg-[var(--accent)]/12 text-[var(--accent)]'
+                : 'border-[var(--border-subtle)] bg-[var(--surface-base)] text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]'
+            }`}
+          >
+            <WrapText className="h-3.5 w-3.5" />
+            <span>Wrap</span>
+          </button>
+
+          {rows.length + 1 <= TABLE_ROW_THRESHOLD && (
+            <button
+              type="button"
+              onClick={handleConvertToTable}
+              title="Convert Data Grid to interactive Tiptap Table"
+              className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--surface-base)] px-2 py-1 text-[11px] font-medium text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]"
+            >
+              <TableIcon className="h-3.5 w-3.5" />
+              <span>Table</span>
+            </button>
+          )}
+
+          <button
+            type="button"
             onClick={handleCopyMarkdown}
             className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--surface-base)] px-2 py-1 text-[11px] font-medium text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]"
           >
@@ -358,7 +436,7 @@ export function DataGridView({ node, updateAttributes, deleteNode, extension }: 
       {/* Virtualized 60 FPS Scrollable Grid Container */}
       <div
         ref={scrollContainerRef}
-        className="relative max-h-[460px] overflow-auto bg-[var(--surface-base)]"
+        className="relative max-h-[520px] overflow-auto bg-[var(--surface-base)]"
       >
         <table className="w-full border-collapse text-left">
           <thead className="sticky top-0 z-10 bg-[var(--surface-code-header)] shadow-2xs">
@@ -479,13 +557,16 @@ export function DataGridView({ node, updateAttributes, deleteNode, extension }: 
               return (
                 <tr
                   key={row.id}
-                  style={{ height: `${virtualRow.size}px` }}
+                  data-index={virtualRow.index}
+                  ref={rowVirtualizer.measureElement}
                   className="border-b border-[var(--border-subtle)]/60 transition-colors hover:bg-[var(--surface-hover)]/60"
                 >
                   {row.getVisibleCells().map((cell) => (
                     <td
                       key={cell.id}
-                      className="max-w-[260px] border-r border-[var(--border-subtle)]/60 px-2 py-1"
+                      className={`border-r border-[var(--border-subtle)]/60 px-2 py-1 align-top ${
+                        wrapCells ? 'max-w-[360px]' : 'max-w-[260px]'
+                      }`}
                     >
                       {flexRender(cell.column.columnDef.cell, cell.getContext())}
                     </td>

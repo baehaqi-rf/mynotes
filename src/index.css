@@ -354,14 +354,15 @@ dialog::backdrop {
 .mynotes-prose .tableWrapper > table td,
 .mynotes-prose > table th,
 .mynotes-prose > table td {
-  min-width: 120px;
+  min-width: 56px;
   min-height: 38px;
   border-right: 1px solid var(--border-subtle);
   border-bottom: 1px solid var(--border-subtle);
-  padding: 0.55rem 0.75rem;
+  padding: 0.5rem 0.65rem;
   vertical-align: top;
   position: relative;
   box-sizing: border-box;
+  overflow-wrap: break-word;
   cursor: text;
 }
 

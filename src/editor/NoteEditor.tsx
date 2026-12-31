@@ -104,23 +104,66 @@ function parseSafeJson(raw: string): JSONContent | null {
 function extractCurrentTableMatrix(editor: ReturnType<typeof useEditor>): {
   columns: string[];
   rows: string[][];
+  from: number;
+  to: number;
 } | null {
   if (!editor) return null;
   const { $from } = editor.state.selection;
   for (let depth = $from.depth; depth > 0; depth--) {
     const node = $from.node(depth);
     if (node.type.name === 'table') {
-      const matrix: string[][] = [];
+      const from = $from.before(depth);
+      const to = $from.after(depth);
+      const rawRows: typeof node[] = [];
       node.forEach((rowNode) => {
-        const rowCells: string[] = [];
-        rowNode.forEach((cellNode) => {
-          rowCells.push(cellNode.textContent.trim());
-        });
-        matrix.push(rowCells);
+        rawRows.push(rowNode);
       });
-      if (matrix.length === 0) return null;
-      const [header, ...body] = matrix;
-      return { columns: header, rows: body };
+      const rowCount = rawRows.length;
+      if (rowCount === 0) return null;
+
+      // 2D occupancy grid so merged rowspan/colspan cells stay aligned on export/conversion
+      const occupied: boolean[][] = Array.from({ length: rowCount }, () => []);
+      const matrix: string[][] = Array.from({ length: rowCount }, () => []);
+      let maxCols = 0;
+
+      for (let r = 0; r < rowCount; r++) {
+        let c = 0;
+        rawRows[r].forEach((cellNode) => {
+          while (occupied[r][c]) c++;
+          const colspan = Math.max(1, Number(cellNode.attrs.colspan ?? 1));
+          const rowspan = Math.min(Math.max(1, Number(cellNode.attrs.rowspan ?? 1)), rowCount - r);
+
+          const lines: string[] = [];
+          cellNode.forEach((block) => {
+            lines.push(block.textContent.trim());
+          });
+          const text = lines.filter((l, idx) => l.length > 0 || (idx > 0 && idx < lines.length - 1)).join('\n').trim();
+
+          matrix[r][c] = text;
+          for (let dr = 0; dr < rowspan; dr++) {
+            for (let dc = 0; dc < colspan; dc++) {
+              occupied[r + dr][c + dc] = true;
+              if (dr !== 0 || dc !== 0) {
+                matrix[r + dr][c + dc] = '';
+              }
+            }
+          }
+          if (c + colspan > maxCols) maxCols = c + colspan;
+          c += colspan;
+        });
+      }
+
+      if (maxCols === 0) return null;
+      const normalized = matrix.map((row) =>
+        Array.from({ length: maxCols }, (_, idx) => row[idx] ?? ''),
+      );
+      const [header, ...body] = normalized;
+      return {
+        columns: header.map((h, idx) => h || `Col ${idx + 1}`),
+        rows: body,
+        from,
+        to,
+      };
     }
   }
   return null;
@@ -298,7 +341,7 @@ export function NoteEditor({
       TaskItem.configure({ nested: true }),
       Table.configure({
         resizable: true,
-        cellMinWidth: 120,
+        cellMinWidth: 56,
         HTMLAttributes: { class: 'mynotes-table' },
       }),
       TableRow,
@@ -1011,6 +1054,31 @@ export function NoteEditor({
             className="inline-flex items-center gap-1 rounded-md px-2 py-1 font-medium text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]"
           >
             <Download className="h-3.5 w-3.5" /> .csv
+          </button>
+          <button
+            type="button"
+            title="Convert table to filterable Data Grid"
+            onClick={() => {
+              const extracted = extractCurrentTableMatrix(editor);
+              if (!extracted) return;
+              editor
+                .chain()
+                .focus()
+                .deleteRange({ from: extracted.from, to: extracted.to })
+                .insertContentAt(extracted.from, {
+                  type: 'dataGrid',
+                  attrs: {
+                    title: `${title || 'Table'} (${extracted.rows.length} rows)`,
+                    columns: extracted.columns,
+                    rows: extracted.rows,
+                  },
+                })
+                .run();
+              onToast('Converted table to filterable Data Grid');
+            }}
+            className="inline-flex items-center gap-1 rounded-md px-2 py-1 font-medium text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]"
+          >
+            <Sheet className="h-3.5 w-3.5" /> Grid
           </button>
           <button
             type="button"
