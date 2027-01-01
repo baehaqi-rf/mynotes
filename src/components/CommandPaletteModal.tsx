@@ -156,7 +156,7 @@ export function CommandPaletteModal({
       },
       {
         id: 'neural-map',
-        label: 'Open Graph View',
+        label: 'Open Second Brain',
         shortcut: 'Ctrl+Shift+G',
         icon: GitFork,
         run: () => {

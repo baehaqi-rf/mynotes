@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useId, useRef, useState } from 'react';
-import { GitFork, X } from 'lucide-react';
+import { GitFork, Search, X } from 'lucide-react';
 import type { KnowledgeGraphResponse } from '@shared/types';
 import { NeuronGraph } from '@/components/NeuronGraph';
 import { GraphSettingsPanel } from '@/components/GraphSettingsPanel';
@@ -38,6 +38,7 @@ export function FullNeuralMapModal({
   const [settingsOpen, setSettingsOpen] = useState(() =>
     typeof window !== 'undefined' ? window.innerWidth >= 1024 : false,
   );
+  const [searchOpen, setSearchOpen] = useState(false);
   const [isAnimating, setIsAnimating] = useState(false);
 
   useEffect(() => {
@@ -45,6 +46,7 @@ export function FullNeuralMapModal({
     onCloseRef.current = onClose;
     if (!open) {
       setIsAnimating(false);
+      setSearchOpen(false);
       setSettings((prev) => (prev.searchQuery ? { ...prev, searchQuery: '' } : prev));
     }
   }, [open, onClose]);
@@ -129,16 +131,26 @@ export function FullNeuralMapModal({
     [settings.searchQuery, updateSettings],
   );
 
+  const handleSelectFolder = useCallback(
+    (folderPath: string) => {
+      const filterToken = `path:"${folderPath}"`;
+      updateSettings({
+        searchQuery: settings.searchQuery.trim() === filterToken ? '' : filterToken,
+      });
+    },
+    [settings.searchQuery, updateSettings],
+  );
+
   return (
     <dialog
       ref={dialogRef}
       aria-labelledby={headingId}
       {...({ closedby: 'any' } as Record<string, string>)}
-      className="m-auto h-[93vh] w-[96vw] max-w-[1440px] overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-base)] p-0 text-[var(--text-primary)] shadow-2xl"
+      className="m-auto h-[95dvh] w-[97vw] max-w-[1440px] overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-base)] p-0 text-[var(--text-primary)] shadow-2xl sm:h-[92vh] sm:w-[95vw]"
     >
       {open ? (
         <div className="flex h-full flex-col">
-          {/* Minimal Single-Row Obsidian Graph Header */}
+          {/* Minimal Single-Row Obsidian Second Brain Header */}
           <div className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--surface-sidebar)] px-3">
             <div className="flex min-w-0 items-center gap-2">
               <GitFork className="h-3.5 w-3.5 shrink-0 text-[#8b5cf6]" />
@@ -146,18 +158,17 @@ export function FullNeuralMapModal({
                 id={headingId}
                 className="truncate text-xs font-semibold tracking-tight text-[var(--text-primary)]"
               >
-                Graph view
+                Second Brain
               </h2>
-              <span className="hidden text-[11px] text-[var(--text-muted)] sm:inline">
+              <span className="truncate text-[11px] text-[var(--text-muted)]">
                 · {graph.stats.total_notes} notes · {graph.stats.total_links} links
-                {graph.stats.orphan_count > 0 ? ` · ${graph.stats.orphan_count} orphans` : ''}
               </span>
             </div>
 
             <button
               type="button"
               onClick={onClose}
-              aria-label="Close graph view"
+              aria-label="Close Second Brain"
               title="Close (Esc)"
               className="rounded-md p-1 text-[var(--text-muted)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]"
             >
@@ -165,7 +176,33 @@ export function FullNeuralMapModal({
             </button>
           </div>
 
-          {/* Full-Bleed Obsidian Graph Canvas with Floating Settings Drawer */}
+          {/* Optional Quick Search Strip (1-tap on mobile or desktop) */}
+          {searchOpen && (
+            <div className="flex items-center gap-2 border-b border-[var(--border-subtle)] bg-[var(--surface-elevated)] px-3 py-1.5">
+              <Search className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+              <input
+                type="text"
+                autoFocus
+                value={settings.searchQuery}
+                onChange={(e) => updateSettings({ searchQuery: e.target.value })}
+                placeholder="Cari catatan, path:folder, #tag, -exclude…"
+                aria-label="Search Second Brain"
+                className="min-w-0 flex-1 bg-transparent text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none"
+              />
+              {settings.searchQuery && (
+                <button
+                  type="button"
+                  onClick={() => updateSettings({ searchQuery: '' })}
+                  aria-label="Clear search"
+                  className="rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+          )}
+
+          {/* Full-Bleed Obsidian Second Brain Canvas */}
           <div className="relative min-h-0 flex-1">
             <NeuronGraph
               nodes={graph.nodes}
@@ -175,6 +212,8 @@ export function FullNeuralMapModal({
               settings={settings}
               isAnimating={isAnimating}
               onAnimationEnd={() => setIsAnimating(false)}
+              searchOpen={searchOpen}
+              onToggleSearch={() => setSearchOpen((v) => !v)}
               settingsOpen={settingsOpen}
               onToggleSettings={() => setSettingsOpen((v) => !v)}
               settingsPanel={
@@ -189,6 +228,7 @@ export function FullNeuralMapModal({
                 />
               }
               onSelectTag={handleSelectTag}
+              onSelectFolder={handleSelectFolder}
               onSelectNote={(noteId) => {
                 onSelectNote(noteId);
                 onClose();

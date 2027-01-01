@@ -488,7 +488,7 @@ export function RightInspectorPanel({
                     className="mt-3 inline-flex items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--surface-elevated)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--surface-hover)]"
                   >
                     <Maximize2 className="h-3 w-3" />
-                    Open global graph
+                    Open Second Brain
                   </button>
                 </div>
               )}
@@ -504,11 +504,11 @@ export function RightInspectorPanel({
               <button
                 type="button"
                 onClick={onOpenFullNeuralMap}
-                title="Open global graph view (Ctrl+Shift+G)"
+                title="Open Second Brain (Ctrl+Shift+G)"
                 className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]"
               >
                 <Maximize2 className="h-3 w-3" />
-                <span>Global graph</span>
+                <span>Second Brain</span>
               </button>
             </div>
           </div>

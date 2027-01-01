@@ -1173,7 +1173,7 @@ export function App() {
                 }`}
               >
                 <GitFork className="h-4 w-4" />
-                <span className="hidden sm:inline">Graph</span>
+                <span className="hidden sm:inline">Second Brain</span>
                 {activeNoteLinkCount > 0 && (
                   <span className="rounded-full bg-[#8b5cf6]/15 px-1.5 font-mono text-[10px] font-semibold text-[#7c3aed] dark:text-[#a882ff]">
                     {activeNoteLinkCount}

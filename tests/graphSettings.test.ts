@@ -98,6 +98,8 @@ describe('Obsidian Graph Settings & Filtering', () => {
   it('hides orphans and ghost nodes when configured in global mode', () => {
     const res = buildObsidianGraphData(sampleNodes, sampleEdges, 'full', null, {
       ...DEFAULT_GLOBAL_GRAPH_SETTINGS,
+      showFolders: false,
+      showTags: false,
       existingOnly: true,
       showOrphans: false,
     });
@@ -106,9 +108,22 @@ describe('Obsidian Graph Settings & Filtering', () => {
     expect(res.displayEdges).toHaveLength(2);
   });
 
+  it('synthesizes Folder Hub nodes connecting notes inside the same folder', () => {
+    const res = buildObsidianGraphData(sampleNodes, sampleEdges, 'full', null, {
+      ...DEFAULT_GLOBAL_GRAPH_SETTINGS,
+      showFolders: true,
+      showTags: false,
+    });
+    const folderHubs = res.visibleNodes.filter((n) => n.is_folder);
+    expect(folderHubs.map((f) => f.title).sort()).toEqual(['1 - Projects', '3 - Resources']);
+    const projectsHub = folderHubs.find((f) => f.title === '1 - Projects');
+    expect(projectsHub?.link_count).toBe(2);
+  });
+
   it('synthesizes #tag nodes when showTags is enabled', () => {
     const res = buildObsidianGraphData(sampleNodes, sampleEdges, 'full', null, {
       ...DEFAULT_GLOBAL_GRAPH_SETTINGS,
+      showFolders: false,
       showTags: true,
     });
     const tagNodes = res.visibleNodes.filter((n) => n.is_tag);

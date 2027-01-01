@@ -109,7 +109,7 @@ export function GraphSettingsPanel({
   return (
     <div
       role="region"
-      aria-label={mode === 'local' ? 'Local graph settings' : 'Graph view settings'}
+      aria-label={mode === 'local' ? 'Local Second Brain settings' : 'Second Brain settings'}
       className={`flex max-h-[calc(100%-1.5rem)] flex-col overflow-hidden rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-elevated)]/95 text-[var(--text-primary)] shadow-xl backdrop-blur-md ${
         mode === 'local' ? 'w-56' : 'w-64'
       }`}
@@ -117,7 +117,7 @@ export function GraphSettingsPanel({
       {/* Header */}
       <div className="flex shrink-0 items-center justify-between border-b border-[var(--border-subtle)] px-3 py-2">
         <span className="text-[11.5px] font-semibold tracking-tight text-[var(--text-primary)]">
-          {mode === 'local' ? 'Local graph' : 'Graph settings'}
+          {mode === 'local' ? 'Local Second Brain' : 'Second Brain Settings'}
         </span>
         <div className="flex items-center gap-0.5">
           <button
@@ -173,10 +173,16 @@ export function GraphSettingsPanel({
                   )}
                 </div>
                 <ObsidianToggle
+                  label="Folders"
+                  checked={settings.showFolders}
+                  onChange={(showFolders) => onChange({ showFolders })}
+                  hint="Tampilkan folder sebagai node hub yang menghubungkan catatan"
+                />
+                <ObsidianToggle
                   label="Tags"
                   checked={settings.showTags}
                   onChange={(showTags) => onChange({ showTags })}
-                  hint="Tampilkan #tag sebagai node di graph"
+                  hint="Tampilkan #tag sebagai node di Second Brain"
                 />
                 <ObsidianToggle
                   label="Existing files only"
@@ -189,12 +195,6 @@ export function GraphSettingsPanel({
                   checked={settings.showOrphans}
                   onChange={(showOrphans) => onChange({ showOrphans })}
                   hint="Tampilkan catatan tanpa tautan"
-                />
-                <ObsidianToggle
-                  label="Folder clusters"
-                  checked={settings.showFolderClusters}
-                  onChange={(showFolderClusters) => onChange({ showFolderClusters })}
-                  hint="Hubungkan catatan di folder yang sama dengan garis halus"
                 />
               </>
             ) : (
@@ -224,6 +224,11 @@ export function GraphSettingsPanel({
                   onChange={(showNeighborLinks) => onChange({ showNeighborLinks })}
                 />
                 <ObsidianToggle
+                  label="Folders"
+                  checked={settings.showFolders}
+                  onChange={(showFolders) => onChange({ showFolders })}
+                />
+                <ObsidianToggle
                   label="Tags"
                   checked={settings.showTags}
                   onChange={(showTags) => onChange({ showTags })}
@@ -232,11 +237,6 @@ export function GraphSettingsPanel({
                   label="Existing files only"
                   checked={settings.existingOnly}
                   onChange={(existingOnly) => onChange({ existingOnly })}
-                />
-                <ObsidianToggle
-                  label="Folder clusters"
-                  checked={settings.showFolderClusters}
-                  onChange={(showFolderClusters) => onChange({ showFolderClusters })}
                 />
               </>
             )}
@@ -258,7 +258,10 @@ export function GraphSettingsPanel({
             <div className="space-y-0.5 pt-0.5">
               {PARA_GROUP_ORDER.map((group) => {
                 const active = mode === 'full' && settings.paraFilter === group.key;
-                const color = PARA_COLORS[group.key];
+                const dotColor =
+                  !settings.colorByPara || group.key === 'other'
+                    ? '#64748b'
+                    : PARA_COLORS[group.key].fill;
                 if (mode === 'local') {
                   return (
                     <div
@@ -268,9 +271,7 @@ export function GraphSettingsPanel({
                       <span>{group.label}</span>
                       <span
                         className="h-2.5 w-2.5 rounded-full"
-                        style={{
-                          backgroundColor: settings.colorByPara ? color.fill : '#888888',
-                        }}
+                        style={{ backgroundColor: dotColor }}
                       />
                     </div>
                   );
@@ -294,9 +295,7 @@ export function GraphSettingsPanel({
                     <span className="truncate">{group.label}</span>
                     <span
                       className="h-2.5 w-2.5 shrink-0 rounded-full"
-                      style={{
-                        backgroundColor: settings.colorByPara ? color.fill : '#888888',
-                      }}
+                      style={{ backgroundColor: dotColor }}
                     />
                   </button>
                 );
