@@ -2,10 +2,10 @@ import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } fro
 import { useLiveQuery } from 'dexie-react-hooks';
 import {
   AlertTriangle,
-  Brain,
   Download,
   FilePlus2,
   Folder as FolderIcon,
+  GitFork,
   History,
   PanelLeft,
   Pin,
@@ -560,12 +560,13 @@ export function App() {
 
   useEffect(() => {
     if (!syncState.hydrated || syncState.status !== 'idle') return;
-    if (syncState.lastSyncedAt !== null && lastGraphSyncAtRef.current === syncState.lastSyncedAt) {
+    const changeStamp = syncState.lastDataChangedAt ?? 0;
+    if (lastGraphSyncAtRef.current === changeStamp) {
       return;
     }
-    lastGraphSyncAtRef.current = syncState.lastSyncedAt;
+    lastGraphSyncAtRef.current = changeStamp;
     void refreshServerGraph();
-  }, [syncState.hydrated, syncState.status, syncState.lastSyncedAt, refreshServerGraph]);
+  }, [syncState.hydrated, syncState.status, syncState.lastDataChangedAt, refreshServerGraph]);
 
   // Clear stale note links immediately when switching notes
   useEffect(() => {
@@ -585,6 +586,11 @@ export function App() {
       setNoteLinksStatus('loading');
     }
   }, [activeNoteId]);
+
+  const noteLinksRef = useRef(noteLinks);
+  useEffect(() => {
+    noteLinksRef.current = noteLinks;
+  }, [noteLinks]);
 
   // Fetch backlinks + unlinked mentions for the active note when inspector is open
   const refreshActiveNoteLinks = useCallback(async () => {
@@ -609,7 +615,10 @@ export function App() {
 
     const controller = new AbortController();
     noteLinksAbortRef.current = controller;
-    setNoteLinksStatus('loading');
+    // Avoid flashing loading skeleton during background refreshes when data for this note is already shown
+    if (noteLinksRef.current?.note_id !== activeNoteId) {
+      setNoteLinksStatus('loading');
+    }
 
     try {
       const report = await apiClient.getNoteLinks(activeNoteId, controller.signal);
@@ -627,7 +636,7 @@ export function App() {
     if (inspectorOpen && activeNoteId) {
       void refreshActiveNoteLinks();
     }
-  }, [inspectorOpen, activeNoteId, syncState.lastSyncedAt, refreshActiveNoteLinks]);
+  }, [inspectorOpen, activeNoteId, syncState.lastDataChangedAt, refreshActiveNoteLinks]);
 
   const handleCreateNoteWithTitle = useCallback(
     async (rawTitle: string, targetFolderId?: string | null) => {
@@ -874,10 +883,18 @@ export function App() {
     }
   }, [folders, refreshServerGraph, showToast, syncState.status]);
 
-  // Global keyboard shortcuts: Ctrl+K, Ctrl+\, Alt+N, Alt+D (Daily Note), Ctrl+Shift+G (Neural Map)
+  // Global keyboard shortcuts: Ctrl+K, Ctrl+\, Alt+N, Alt+D (Daily Note), Ctrl+Shift+G (Graph View)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const mod = e.metaKey || e.ctrlKey;
+      const target = e.target as HTMLElement | null;
+      const isEditable = Boolean(
+        target &&
+          (target.tagName === 'INPUT' ||
+            target.tagName === 'TEXTAREA' ||
+            target.tagName === 'SELECT' ||
+            target.isContentEditable),
+      );
       if (mod && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         setCommandPaletteOpen((prev) => !prev);
@@ -887,10 +904,10 @@ export function App() {
       } else if (mod && e.key === '\\') {
         e.preventDefault();
         setSidebarOpen((prev) => !prev);
-      } else if (e.altKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase() === 'n') {
+      } else if (!isEditable && e.altKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase() === 'n') {
         e.preventDefault();
         void handleCreateNote();
-      } else if (e.altKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase() === 'd') {
+      } else if (!isEditable && e.altKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase() === 'd') {
         e.preventDefault();
         void handleOpenDailyNote();
       }
@@ -1111,6 +1128,7 @@ export function App() {
                     type="button"
                     onClick={() => setRevisionsOpen(true)}
                     title="Revision history (last 10 snapshots)"
+                    aria-label="Revision history"
                     className="inline-flex items-center gap-1 rounded-lg px-2 py-1.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]"
                   >
                     <History className="h-4 w-4" />
@@ -1121,6 +1139,7 @@ export function App() {
                     type="button"
                     onClick={() => void handleExportSingleMarkdown(activeNote)}
                     title="Export note as .md"
+                    aria-label="Export note as Markdown"
                     className="inline-flex items-center gap-1 rounded-lg px-2 py-1.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]"
                   >
                     <Download className="h-4 w-4" />
@@ -1144,19 +1163,19 @@ export function App() {
               <button
                 type="button"
                 onClick={() => setInspectorOpen((prev) => !prev)}
-                title="Toggle Second Brain Inspector (Neuron, Backlinks, Outline)"
-                aria-label="Toggle Second Brain Inspector"
+                title="Toggle Second Brain Sidebar (Local Graph, Backlinks, Outgoing Links, Outline)"
+                aria-label="Toggle Second Brain Sidebar"
                 aria-expanded={inspectorOpen}
                 className={`inline-flex items-center gap-1 rounded-lg px-2 py-1.5 text-xs font-medium transition-colors ${
                   inspectorOpen
-                    ? 'bg-indigo-500/15 text-indigo-500 dark:text-indigo-300'
+                    ? 'bg-[#8b5cf6]/15 text-[#7c3aed] dark:text-[#a882ff]'
                     : 'text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]'
                 }`}
               >
-                <Brain className="h-4 w-4" />
-                <span className="hidden sm:inline">Neuron</span>
+                <GitFork className="h-4 w-4" />
+                <span className="hidden sm:inline">Graph</span>
                 {activeNoteLinkCount > 0 && (
-                  <span className="rounded-full bg-indigo-500/20 px-1.5 text-[10px] font-semibold text-indigo-500 dark:text-indigo-300">
+                  <span className="rounded-full bg-[#8b5cf6]/15 px-1.5 font-mono text-[10px] font-semibold text-[#7c3aed] dark:text-[#a882ff]">
                     {activeNoteLinkCount}
                   </span>
                 )}
@@ -1234,7 +1253,7 @@ export function App() {
               </h1>
               <p className="mt-2 max-w-md text-sm leading-relaxed text-[var(--text-secondary)]">
                 Zero-latency typing stored in IndexedDB, synced monotonically to Cloudflare D1, with
-                [[Wikilinks]], Neural Knowledge Graph, PARA Daily Notes, and MCP AI integration.
+                [[Wikilinks]], Obsidian-style Graph View, PARA Daily Notes, and MCP AI integration.
               </p>
               <div className="mt-6 flex flex-wrap items-center justify-center gap-2.5">
                 <button

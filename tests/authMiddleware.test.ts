@@ -419,7 +419,7 @@ describe('DEV_BYPASS_AUTH localhost guard & CSRF protection', () => {
     );
     expect(badUpload.status).toBe(403);
 
-    // Header-authenticated (Cf-Access-Jwt-Assertion) bypasses cookie CSRF check
+    // Pure non-browser header-authenticated (Cf-Access-Jwt-Assertion without cookie/Origin/Sec-Fetch-Site) passes
     const headerAuthed = await app.request(
       'https://notes.example.com/api/notes',
       {
@@ -433,6 +433,24 @@ describe('DEV_BYPASS_AUTH localhost guard & CSRF protection', () => {
       env,
     );
     expect(headerAuthed.status).toBe(200);
+
+    // P0-1 regression: behind Cloudflare Access, edge injects Cf-Access-Jwt-Assertion alongside browser Cookie/Origin —
+    // cross-origin requests MUST still be rejected with 403!
+    const edgeInjectedCrossOrigin = await app.request(
+      'https://notes.example.com/api/notes',
+      {
+        method: 'POST',
+        headers: {
+          'Cf-Access-Jwt-Assertion': token,
+          Cookie: cookie,
+          Origin: 'https://evil.example.com',
+          'Content-Type': 'application/json',
+        },
+        body: '{}',
+      },
+      env,
+    );
+    expect(edgeInjectedCrossOrigin.status).toBe(403);
 
     // Cookie-authed DELETE without Content-Type -> 403; with JSON + Origin -> 200
     const delNoCt = await app.request(

@@ -1,5 +1,17 @@
 @import "tailwindcss";
 
+/* Sync Tailwind v4 dark: variant with manual [data-theme] toggle AND OS prefers-color-scheme */
+@custom-variant dark {
+  &:where([data-theme="dark"], [data-theme="dark"] *) {
+    @slot;
+  }
+  @media (prefers-color-scheme: dark) {
+    &:where(:root:not([data-theme="light"]), :root:not([data-theme="light"]) *) {
+      @slot;
+    }
+  }
+}
+
 @theme {
   --font-sans: "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   --font-display: "Plus Jakarta Sans", "Inter", system-ui, sans-serif;
@@ -222,47 +234,47 @@ dialog::backdrop {
 .mynotes-prose .wiki-link-chip {
   display: inline-flex;
   align-items: center;
-  gap: 0.2em;
-  padding: 0.05em 0.48em;
-  margin: 0 0.08em;
-  border-radius: 6px;
+  gap: 0.15em;
+  padding: 0.02em 0.36em;
+  margin: 0 0.04em;
+  border-radius: 4px;
   font-weight: 500;
-  font-size: 0.93em;
-  color: var(--accent);
-  background: color-mix(in srgb, var(--accent) 12%, transparent);
-  border: 1px solid color-mix(in srgb, var(--accent) 28%, transparent);
+  font-size: 0.94em;
+  color: #7c3aed;
+  background: color-mix(in srgb, #8b5cf6 10%, transparent);
+  text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, #8b5cf6 40%, transparent);
+  text-underline-offset: 2px;
   cursor: pointer;
-  transition: background-color 140ms ease, border-color 140ms ease, box-shadow 140ms ease;
+  transition: background-color 120ms ease, text-decoration-color 120ms ease;
   vertical-align: baseline;
 }
 
-.mynotes-prose .wiki-link-chip::before {
-  content: '⟦';
-  opacity: 0.5;
-  font-size: 0.85em;
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .mynotes-prose .wiki-link-chip {
+    color: #a882ff;
+  }
 }
 
-.mynotes-prose .wiki-link-chip::after {
-  content: '⟧';
-  opacity: 0.5;
-  font-size: 0.85em;
+:root[data-theme="dark"] .mynotes-prose .wiki-link-chip {
+  color: #a882ff;
 }
 
 .mynotes-prose .wiki-link-chip:hover {
-  background: color-mix(in srgb, var(--accent) 20%, transparent);
-  border-color: color-mix(in srgb, var(--accent) 55%, transparent);
-  box-shadow: 0 0 12px color-mix(in srgb, var(--accent) 28%, transparent);
+  background: color-mix(in srgb, #8b5cf6 18%, transparent);
+  text-decoration-color: currentColor;
 }
 
 .mynotes-prose .wiki-link-chip.wiki-link-ghost {
   color: var(--text-muted);
   background: transparent;
-  border: 1px dashed color-mix(in srgb, var(--text-muted) 45%, transparent);
+  text-decoration-style: dashed;
+  text-decoration-color: color-mix(in srgb, var(--text-muted) 55%, transparent);
 }
 
 .mynotes-prose .wiki-link-chip.wiki-link-ghost:hover {
-  color: var(--accent);
-  border-color: var(--accent);
+  color: #8b5cf6;
+  background: color-mix(in srgb, #8b5cf6 10%, transparent);
 }
 
 .mynotes-prose code:not(pre code) {
@@ -447,3 +459,95 @@ dialog::backdrop {
     pointer-events: auto;
   }
 }
+
+/* Obsidian-style native <details> accordions (Modern Web Guidance: custom rotating marker + ::details-content) */
+.obsidian-details > .obsidian-summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  cursor: pointer;
+  user-select: none;
+}
+
+.obsidian-details > .obsidian-summary::-webkit-details-marker {
+  display: none;
+}
+
+.obsidian-details > .obsidian-summary::before {
+  content: "";
+  inline-size: 0.85em;
+  block-size: 0.85em;
+  flex-shrink: 0;
+  background-color: var(--text-muted);
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'/%3E%3C/svg%3E")
+    no-repeat center / contain;
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'/%3E%3C/svg%3E")
+    no-repeat center / contain;
+  rotate: -90deg;
+}
+
+.obsidian-details[open] > .obsidian-summary::before {
+  rotate: 0deg;
+}
+
+.obsidian-details::details-content {
+  interpolate-size: allow-keywords;
+  overflow: clip;
+  contain: layout;
+}
+
+.obsidian-details:not([open])::details-content {
+  block-size: 0;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .obsidian-details > .obsidian-summary::before {
+    transition: rotate 160ms ease;
+  }
+  .obsidian-details::details-content {
+    transition: block-size 180ms ease, content-visibility 180ms ease;
+    transition-behavior: allow-discrete;
+  }
+}
+
+/* Compact Obsidian-style range sliders */
+.obsidian-range {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--border-strong);
+  cursor: pointer;
+}
+
+.obsidian-range:focus-visible {
+  outline: 2px solid #8b5cf6;
+  outline-offset: 4px;
+}
+
+.obsidian-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 12px;
+  height: 12px;
+  border-radius: 999px;
+  background: #8b5cf6;
+  border: 2px solid var(--surface-elevated);
+  box-shadow: 0 1px 2px rgb(0 0 0 / 0.3);
+  transition: transform 120ms ease;
+}
+
+.obsidian-range::-webkit-slider-thumb:hover {
+  transform: scale(1.15);
+}
+
+.obsidian-range::-moz-range-thumb {
+  width: 12px;
+  height: 12px;
+  border-radius: 999px;
+  background: #8b5cf6;
+  border: 2px solid var(--surface-elevated);
+  box-shadow: 0 1px 2px rgb(0 0 0 / 0.3);
+}
+

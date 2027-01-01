@@ -1,23 +1,45 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { ExternalLink, FilePlus2, Folder, Maximize2, RotateCcw } from 'lucide-react';
-import type { GraphEdge, GraphNode, ParaCategory } from '@shared/types';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Crosshair,
+  ExternalLink,
+  FilePlus2,
+  Folder,
+  Maximize2,
+  Minus,
+  Plus,
+  Settings2,
+} from 'lucide-react';
+import type { GraphEdge, GraphNode } from '@shared/types';
 import { PARA_COLORS } from '@shared/wikilinks';
+import {
+  buildObsidianGraphData,
+  computeLabelOpacity,
+  DEFAULT_GLOBAL_GRAPH_SETTINGS,
+  DEFAULT_LOCAL_GRAPH_SETTINGS,
+  type ObsidianGraphNode,
+  type ObsidianGraphSettings,
+} from '@/utils/graphSettings';
 
 export interface NeuronGraphProps {
   nodes: GraphNode[];
   edges: GraphEdge[];
   activeNoteId?: string | null;
   mode: 'local' | 'full';
-  showImplicitClusters?: boolean;
-  showOrphans?: boolean;
-  searchQuery?: string;
+  settings?: ObsidianGraphSettings;
+  isAnimating?: boolean;
+  onAnimationEnd?: () => void;
   onSelectNote: (noteId: string) => void;
   onCreateGhostNote: (title: string) => void;
+  onSelectTag?: (tag: string) => void;
   onExpandFull?: () => void;
+  settingsOpen?: boolean;
+  onToggleSettings?: () => void;
+  settingsPanel?: React.ReactNode;
+  className?: string;
 }
 
 interface SimNode {
-  data: GraphNode;
+  data: ObsidianGraphNode;
   x: number;
   y: number;
   vx: number;
@@ -30,139 +52,75 @@ interface SimEdge {
   target: SimNode;
   type: GraphEdge['type'];
   label?: string;
-  phaseOffset: number;
 }
 
-const HALO_SPRITE_SIZE = 64;
-const PULSE_SPRITE_SIZE = 24;
-const MIN_SCALE = 0.32;
-const MAX_SCALE = 3.6;
+const MIN_SCALE = 0.22;
+const MAX_SCALE = 4.2;
 
-function createHaloSprites(): Record<ParaCategory, HTMLCanvasElement> {
-  const sprites = {} as Record<ParaCategory, HTMLCanvasElement>;
-  const half = HALO_SPRITE_SIZE / 2;
-
-  for (const key of Object.keys(PARA_COLORS) as ParaCategory[]) {
-    const canvas = document.createElement('canvas');
-    canvas.width = HALO_SPRITE_SIZE;
-    canvas.height = HALO_SPRITE_SIZE;
-    const ctx = canvas.getContext('2d');
-    if (ctx) {
-      const grad = ctx.createRadialGradient(half, half, half * 0.1, half, half, half);
-      grad.addColorStop(0, PARA_COLORS[key].glow);
-      grad.addColorStop(1, 'rgba(0,0,0,0)');
-      ctx.fillStyle = grad;
-      ctx.fillRect(0, 0, HALO_SPRITE_SIZE, HALO_SPRITE_SIZE);
-    }
-    sprites[key] = canvas;
-  }
-
-  return sprites;
-}
-
-function createPulseSprite(isDark: boolean): HTMLCanvasElement {
-  const canvas = document.createElement('canvas');
-  canvas.width = PULSE_SPRITE_SIZE;
-  canvas.height = PULSE_SPRITE_SIZE;
-  const ctx = canvas.getContext('2d');
-  if (ctx) {
-    const half = PULSE_SPRITE_SIZE / 2;
-    const grad = ctx.createRadialGradient(half, half, 1, half, half, half);
-    grad.addColorStop(0, isDark ? 'rgba(199, 210, 254, 0.95)' : 'rgba(79, 70, 229, 0.95)');
-    grad.addColorStop(1, 'rgba(99, 102, 241, 0)');
-    ctx.fillStyle = grad;
-    ctx.fillRect(0, 0, PULSE_SPRITE_SIZE, PULSE_SPRITE_SIZE);
-  }
-  return canvas;
-}
-
-/**
- * Generates subtle implicit folder & shared-tag synaptic edges so the Neural Map
- * immediately visualizes PARA clusters even before every note has explicit [[wikilinks]].
- */
-function buildDisplayEdges(
-  visibleNodes: GraphNode[],
-  explicitEdges: GraphEdge[],
-  includeImplicit: boolean,
-): GraphEdge[] {
-  const idSet = new Set(visibleNodes.map((n) => n.id));
-  const out: GraphEdge[] = [];
-  const pairSeen = new Set<string>();
-
-  for (const e of explicitEdges) {
-    if (!idSet.has(e.source) || !idSet.has(e.target) || e.source === e.target) continue;
-    const key = e.source < e.target ? `${e.source}::${e.target}` : `${e.target}::${e.source}`;
-    pairSeen.add(key);
-    out.push(e);
-  }
-
-  if (!includeImplicit) return out;
-
-  // Star-topology within each folder (connects each note to the highest-degree/most-recent hub in that folder)
-  const byFolder = new Map<string, GraphNode[]>();
-  for (const n of visibleNodes) {
-    if (n.is_ghost || !n.folder_id) continue;
-    const list = byFolder.get(n.folder_id);
-    if (list) list.push(n);
-    else byFolder.set(n.folder_id, [n]);
-  }
-  for (const members of byFolder.values()) {
-    if (members.length < 2) continue;
-    members.sort((a, b) => b.link_count - a.link_count || b.updated_at - a.updated_at);
-    const hub = members[0];
-    for (let i = 1; i < Math.min(members.length, 24); i++) {
-      const m = members[i];
-      const key = hub.id < m.id ? `${hub.id}::${m.id}` : `${m.id}::${hub.id}`;
-      if (pairSeen.has(key)) continue;
-      pairSeen.add(key);
-      out.push({ source: hub.id, target: m.id, type: 'folder' });
-    }
-  }
-
-  // Star-topology for shared tags (skip generic 'daily-note' tag if already grouped by Daily Notes folder)
-  const byTag = new Map<string, GraphNode[]>();
-  for (const n of visibleNodes) {
-    if (n.is_ghost) continue;
-    for (const rawTag of n.tags) {
-      const tag = rawTag.toLowerCase();
-      if (tag === 'daily-note') continue;
-      const list = byTag.get(tag);
-      if (list) list.push(n);
-      else byTag.set(tag, [n]);
-    }
-  }
-  for (const [tag, members] of byTag.entries()) {
-    if (members.length < 2) continue;
-    const hub = members[0];
-    for (let i = 1; i < Math.min(members.length, 16); i++) {
-      const m = members[i];
-      const key = hub.id < m.id ? `${hub.id}::${m.id}` : `${m.id}::${hub.id}`;
-      if (pairSeen.has(key)) continue;
-      pairSeen.add(key);
-      out.push({ source: hub.id, target: m.id, type: 'tag', label: `#${tag}` });
-    }
-  }
-
-  return out;
-}
+const OBSIDIAN_PALETTE = {
+  dark: {
+    bg: '#1e1e1e',
+    nodeDefault: '#a1a1aa',
+    nodeActive: '#a882ff',
+    nodeHover: '#a882ff',
+    nodeGhostFill: '#3f3f46',
+    nodeGhostStroke: '#71717a',
+    nodeTag: '#4ade80',
+    edgeDefault: 'rgba(255, 255, 255, 0.16)',
+    edgeFolder: 'rgba(255, 255, 255, 0.08)',
+    edgeHighlight: 'rgba(168, 130, 255, 0.85)',
+    edgeDimmed: 'rgba(255, 255, 255, 0.04)',
+    labelDefault: '#bababa',
+    labelStrong: '#f4f4f5',
+    ringActive: 'rgba(168, 130, 255, 0.7)',
+    ringHover: 'rgba(255, 255, 255, 0.85)',
+  },
+  light: {
+    bg: '#f7f7f8',
+    nodeDefault: '#71717a',
+    nodeActive: '#7c3aed',
+    nodeHover: '#7c3aed',
+    nodeGhostFill: '#d4d4d8',
+    nodeGhostStroke: '#a1a1aa',
+    nodeTag: '#16a34a',
+    edgeDefault: 'rgba(15, 23, 42, 0.16)',
+    edgeFolder: 'rgba(15, 23, 42, 0.08)',
+    edgeHighlight: 'rgba(124, 58, 237, 0.82)',
+    edgeDimmed: 'rgba(15, 23, 42, 0.04)',
+    labelDefault: '#52525b',
+    labelStrong: '#18181b',
+    ringActive: 'rgba(124, 58, 237, 0.65)',
+    ringHover: 'rgba(24, 24, 27, 0.65)',
+  },
+} as const;
 
 export function NeuronGraph({
   nodes,
   edges,
   activeNoteId,
   mode,
-  showImplicitClusters = true,
-  showOrphans = true,
-  searchQuery = '',
+  settings: providedSettings,
+  isAnimating = false,
+  onAnimationEnd,
   onSelectNote,
   onCreateGhostNote,
+  onSelectTag,
   onExpandFull,
+  settingsOpen = false,
+  onToggleSettings,
+  settingsPanel,
+  className,
 }: NeuronGraphProps) {
+  const settings =
+    providedSettings ??
+    (mode === 'local' ? DEFAULT_LOCAL_GRAPH_SETTINGS : DEFAULT_GLOBAL_GRAPH_SETTINGS);
+
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const [hoveredNode, setHoveredNode] = useState<GraphNode | null>(null);
-  const [selectedMobileNode, setSelectedMobileNode] = useState<GraphNode | null>(null);
+  const [hoveredNode, setHoveredNode] = useState<ObsidianGraphNode | null>(null);
+  const [selectedMobileNode, setSelectedMobileNode] = useState<ObsidianGraphNode | null>(null);
   const [isDark, setIsDark] = useState(true);
+  const [animRevealCount, setAnimRevealCount] = useState<number | null>(null);
 
   const transformRef = useRef({ x: 0, y: 0, scale: 1 });
   const simNodesRef = useRef<SimNode[]>([]);
@@ -181,13 +139,18 @@ export function NeuronGraph({
   const wakeRef = useRef<() => void>(() => {});
   const lastTapRef = useRef<{ id: string; time: number } | null>(null);
   const reducedMotionRef = useRef(false);
+  const onAnimationEndRef = useRef(onAnimationEnd);
 
-  // Refs synced cleanly without tearing down the canvas effect
   const adjacencyRef = useRef<Map<string, Set<string>>>(new Map());
   const activeNoteIdRef = useRef<string | null | undefined>(activeNoteId);
   const isDarkRef = useRef(isDark);
+  const settingsRef = useRef<ObsidianGraphSettings>(settings);
 
-  // Track theme changes cleanly
+  useEffect(() => {
+    onAnimationEndRef.current = onAnimationEnd;
+  }, [onAnimationEnd]);
+
+  // Track app dark/light theme cleanly
   useEffect(() => {
     const checkTheme = () => {
       const attr = document.documentElement.getAttribute('data-theme');
@@ -210,88 +173,126 @@ export function NeuronGraph({
     };
   }, []);
 
-  // Filter nodes & compute edges
-  const { visibleNodes, displayEdges, adjacency } = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    let baseNodes = nodes;
+  // Build Obsidian-filtered graph dataset
+  const fullGraphData = useMemo(
+    () => buildObsidianGraphData(nodes, edges, mode, activeNoteId, settings),
+    [nodes, edges, mode, activeNoteId, settings],
+  );
 
-    if (!showOrphans && mode === 'full') {
-      baseNodes = baseNodes.filter(
-        (n) => n.link_count > 0 || n.id === activeNoteId || n.is_ghost,
-      );
-    }
+  // Chronological time-lapse growth playback (Obsidian "Animate" button)
+  const chronologicalIds = useMemo(() => {
+    return [...fullGraphData.visibleNodes]
+      .sort((a, b) => {
+        if (Boolean(a.is_tag) !== Boolean(b.is_tag)) return a.is_tag ? 1 : -1;
+        return (a.updated_at || Number.MAX_SAFE_INTEGER) - (b.updated_at || Number.MAX_SAFE_INTEGER);
+      })
+      .map((n) => n.id);
+  }, [fullGraphData.visibleNodes]);
 
-    if (q) {
-      const matchedIds = new Set(
-        baseNodes
-          .filter(
-            (n) =>
-              n.title.toLowerCase().includes(q) ||
-              n.folder_path.toLowerCase().includes(q) ||
-              n.tags.some((t) => t.toLowerCase().includes(q)),
-          )
-          .map((n) => n.id),
-      );
-      // Include strictly 1-hop neighbors without mutating matchedIds during iteration
-      const expandedIds = new Set(matchedIds);
-      for (const e of edges) {
-        if (matchedIds.has(e.source)) expandedIds.add(e.target);
-        if (matchedIds.has(e.target)) expandedIds.add(e.source);
-      }
-      baseNodes = baseNodes.filter((n) => expandedIds.has(n.id));
-    }
-
-    const allEdges = buildDisplayEdges(baseNodes, edges, showImplicitClusters);
-
-    if (mode === 'local' && activeNoteId) {
-      const adj = new Map<string, Set<string>>();
-      for (const e of allEdges) {
-        if (!adj.has(e.source)) adj.set(e.source, new Set());
-        if (!adj.has(e.target)) adj.set(e.target, new Set());
-        adj.get(e.source)!.add(e.target);
-        adj.get(e.target)!.add(e.source);
-      }
-      const keep = new Set<string>([activeNoteId]);
-      for (const nb of adj.get(activeNoteId) ?? []) {
-        keep.add(nb);
-      }
-      const localNodes = baseNodes.filter((n) => keep.has(n.id));
-      const localEdges = allEdges.filter((e) => keep.has(e.source) && keep.has(e.target));
-      return { visibleNodes: localNodes, displayEdges: localEdges, adjacency: adj };
-    }
-
-    const adj = new Map<string, Set<string>>();
-    for (const e of allEdges) {
-      if (!adj.has(e.source)) adj.set(e.source, new Set());
-      if (!adj.has(e.target)) adj.set(e.target, new Set());
-      adj.get(e.source)!.add(e.target);
-      adj.get(e.target)!.add(e.source);
-    }
-
-    return { visibleNodes: baseNodes, displayEdges: allEdges, adjacency: adj };
-  }, [nodes, edges, activeNoteId, mode, showImplicitClusters, showOrphans, searchQuery]);
-
-  // Lightweight sync for refs used by the persistent canvas effect
   useEffect(() => {
+    if (!isAnimating) {
+      setAnimRevealCount(null);
+      return;
+    }
+    const total = chronologicalIds.length;
+    if (total === 0) {
+      onAnimationEndRef.current?.();
+      return;
+    }
+    let current = 1;
+    setAnimRevealCount(current);
+    const stepMs = Math.max(45, Math.min(260, Math.floor(3800 / Math.max(total, 1))));
+    const timer = window.setInterval(() => {
+      current += 1;
+      if (current >= total) {
+        window.clearInterval(timer);
+        setAnimRevealCount(null);
+        onAnimationEndRef.current?.();
+        return;
+      }
+      setAnimRevealCount(current);
+    }, stepMs);
+    return () => window.clearInterval(timer);
+  }, [isAnimating, chronologicalIds.length]);
+
+  const { visibleNodes, displayEdges, adjacency } = useMemo(() => {
+    if (animRevealCount === null || animRevealCount >= chronologicalIds.length) {
+      return fullGraphData;
+    }
+    const allowed = new Set(chronologicalIds.slice(0, animRevealCount));
+    const slicedNodes = fullGraphData.visibleNodes.filter((n) => allowed.has(n.id));
+    const slicedEdges = fullGraphData.displayEdges.filter(
+      (e) => allowed.has(e.source) && allowed.has(e.target),
+    );
+    const slicedAdj = new Map<string, Set<string>>();
+    for (const e of slicedEdges) {
+      let s = slicedAdj.get(e.source);
+      if (!s) {
+        s = new Set();
+        slicedAdj.set(e.source, s);
+      }
+      s.add(e.target);
+      let t = slicedAdj.get(e.target);
+      if (!t) {
+        t = new Set();
+        slicedAdj.set(e.target, t);
+      }
+      t.add(e.source);
+    }
+    return { visibleNodes: slicedNodes, displayEdges: slicedEdges, adjacency: slicedAdj };
+  }, [fullGraphData, animRevealCount, chronologicalIds]);
+
+  // Keep refs synced without recreating the canvas loop
+  useEffect(() => {
+    const prev = settingsRef.current;
+    const physicsChanged =
+      prev.centerForce !== settings.centerForce ||
+      prev.repelForce !== settings.repelForce ||
+      prev.linkForce !== settings.linkForce ||
+      prev.linkDistance !== settings.linkDistance;
+    settingsRef.current = settings;
     adjacencyRef.current = adjacency;
     activeNoteIdRef.current = activeNoteId;
     isDarkRef.current = isDark;
+    if (physicsChanged) {
+      energyRef.current = Math.max(energyRef.current, 0.75);
+      coolingRef.current = 1.0;
+    }
+    // Update radii cleanly without reheating physics when only nodeSize changes
+    if (prev.nodeSize !== settings.nodeSize) {
+      for (const s of simNodesRef.current) {
+        const isCenter = s.data.id === activeNoteId;
+        const baseRadius = s.data.is_ghost
+          ? 4.0
+          : s.data.is_tag
+            ? 4.4
+            : Math.min(
+                11.5,
+                4.2 + Math.sqrt(Math.max(s.data.link_count, 0)) * 1.65 + (isCenter ? 1.4 : 0),
+              );
+        s.radius = baseRadius * settings.nodeSize;
+      }
+    }
     wakeRef.current();
-  }, [adjacency, activeNoteId, isDark]);
+  }, [adjacency, activeNoteId, isDark, settings]);
 
-  // Initialize simulation nodes & edges in place so active drags never lose identity
+  // Sync simulation nodes & edges in place so existing positions/drags remain smooth
   useEffect(() => {
     const prevById = new Map(simNodesRef.current.map((s) => [s.data.id, s]));
     const visibleById = new Map(visibleNodes.map((n) => [n.id, n]));
     const count = Math.max(visibleNodes.length, 1);
-    const spread = mode === 'local' ? 88 : Math.min(240, 80 + Math.sqrt(count) * 32);
+    const spread = mode === 'local' ? 76 : Math.min(240, 75 + Math.sqrt(count) * 30);
+    const nodeSize = settingsRef.current.nodeSize;
 
     const nextSimNodes: SimNode[] = visibleNodes.map((n, idx) => {
       const existing = prevById.get(n.id);
       const isCenter = n.id === activeNoteId;
-      const radius = n.is_ghost
-        ? 5.5
-        : Math.min(15, 6 + Math.sqrt(Math.max(n.link_count, 0)) * 2.4 + (isCenter ? 2 : 0));
+      const baseRadius = n.is_ghost
+        ? 4.0
+        : n.is_tag
+          ? 4.4
+          : Math.min(11.5, 4.2 + Math.sqrt(Math.max(n.link_count, 0)) * 1.65 + (isCenter ? 1.4 : 0));
+      const radius = baseRadius * nodeSize;
 
       if (existing) {
         existing.data = n;
@@ -300,7 +301,7 @@ export function NeuronGraph({
       }
 
       const angle = (idx / count) * Math.PI * 2;
-      const dist = isCenter ? 0 : spread * (0.45 + ((idx * 37) % 100) / 160);
+      const dist = isCenter ? 0 : spread * (0.4 + ((idx * 41) % 100) / 160);
       return {
         data: n,
         x: Math.cos(angle) * dist,
@@ -313,7 +314,7 @@ export function NeuronGraph({
 
     const simMap = new Map(nextSimNodes.map((s) => [s.data.id, s]));
     const nextSimEdges: SimEdge[] = [];
-    displayEdges.forEach((e, idx) => {
+    for (const e of displayEdges) {
       const s = simMap.get(e.source);
       const t = simMap.get(e.target);
       if (s && t) {
@@ -322,15 +323,13 @@ export function NeuronGraph({
           target: t,
           type: e.type,
           label: e.label,
-          phaseOffset: (idx * 0.23) % 1,
         });
       }
-    });
+    }
 
     simNodesRef.current = nextSimNodes;
     simEdgesRef.current = nextSimEdges;
 
-    // Clear stale drag/hover/selection references if removed from visibleNodes
     if (draggingNodeIdRef.current && !visibleById.has(draggingNodeIdRef.current)) {
       draggingNodeIdRef.current = null;
     }
@@ -340,7 +339,9 @@ export function NeuronGraph({
     } else if (hoveredIdRef.current) {
       const updated = visibleById.get(hoveredIdRef.current) ?? null;
       if (updated) {
-        setHoveredNode((prev) => (prev && prev.id === updated.id && prev !== updated ? updated : prev));
+        setHoveredNode((prev) =>
+          prev && prev.id === updated.id && prev !== updated ? updated : prev,
+        );
       }
     }
     if (selectedMobileNodeIdRef.current && !visibleById.has(selectedMobileNodeIdRef.current)) {
@@ -360,14 +361,51 @@ export function NeuronGraph({
     wakeRef.current();
   }, [visibleNodes, displayEdges, activeNoteId, mode]);
 
-  const resetCamera = () => {
-    transformRef.current = { x: 0, y: 0, scale: 1 };
-    energyRef.current = Math.max(energyRef.current, 0.25);
-    coolingRef.current = 1.0;
+  const zoomBy = useCallback((factor: number) => {
+    const prev = transformRef.current.scale;
+    const next = Math.min(Math.max(prev * factor, MIN_SCALE), MAX_SCALE);
+    transformRef.current.scale = next;
     wakeRef.current();
-  };
+  }, []);
 
-  // Main High-DPI Canvas 2D simulation + rendering loop (depends ONLY on [mode] to avoid flicker/teardown)
+  const fitView = useCallback(() => {
+    const sNodes = simNodesRef.current;
+    const container = containerRef.current;
+    if (!container || sNodes.length === 0) {
+      transformRef.current = { x: 0, y: 0, scale: 1 };
+      wakeRef.current();
+      return;
+    }
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    for (const n of sNodes) {
+      if (n.x < minX) minX = n.x;
+      if (n.x > maxX) maxX = n.x;
+      if (n.y < minY) minY = n.y;
+      if (n.y > maxY) maxY = n.y;
+    }
+    const graphW = Math.max(80, maxX - minX + 90);
+    const graphH = Math.max(80, maxY - minY + 90);
+    const pad = mode === 'local' ? 0.78 : 0.84;
+    const viewW = container.clientWidth || 300;
+    const viewH = container.clientHeight || 240;
+    const nextScale = Math.min(
+      Math.max(Math.min((viewW * pad) / graphW, (viewH * pad) / graphH), MIN_SCALE),
+      mode === 'local' ? 1.45 : 1.8,
+    );
+    const midX = (minX + maxX) / 2;
+    const midY = (minY + maxY) / 2;
+    transformRef.current = {
+      x: -midX * nextScale,
+      y: -midY * nextScale,
+      scale: nextScale,
+    };
+    wakeRef.current();
+  }, [mode]);
+
+  // Persistent High-DPI Canvas 2D Simulation & Obsidian Rendering Loop
   useEffect(() => {
     const canvas = canvasRef.current;
     const container = containerRef.current;
@@ -376,73 +414,23 @@ export function NeuronGraph({
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    // Pre-rendered sprite caches (zero createRadialGradient calls during frame draws)
-    const haloSprites = createHaloSprites();
-    const pulseSpriteDark = createPulseSprite(true);
-    const pulseSpriteLight = createPulseSprite(false);
-
-    // Offscreen background cache (rebuilt only on resize or theme change)
-    const bgCanvas = document.createElement('canvas');
-    const bgCtx = bgCanvas.getContext('2d');
-    let cachedBgDark: boolean | null = null;
-
     let width = container.clientWidth || 280;
     let height = container.clientHeight || 240;
     let dpr = Math.min(window.devicePixelRatio || 1, 2);
     let rafId: number | null = null;
-    let pulseTimerId: number | null = null;
     let disposed = false;
 
     const reducedMotionMq = window.matchMedia('(prefers-reduced-motion: reduce)');
     reducedMotionRef.current = reducedMotionMq.matches;
 
-    const rebuildBgCache = (dark: boolean) => {
-      if (!bgCtx) return;
-      bgCanvas.width = Math.max(1, Math.floor(width * dpr));
-      bgCanvas.height = Math.max(1, Math.floor(height * dpr));
-      bgCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
-
-      const bgGrad = bgCtx.createRadialGradient(
-        width * 0.5,
-        height * 0.45,
-        12,
-        width * 0.5,
-        height * 0.5,
-        Math.max(width, height) * 0.75,
-      );
-      if (dark) {
-        bgGrad.addColorStop(0, '#11162a');
-        bgGrad.addColorStop(0.65, '#0b0e19');
-        bgGrad.addColorStop(1, '#070912');
-      } else {
-        bgGrad.addColorStop(0, '#f8faff');
-        bgGrad.addColorStop(1, '#eef2ff');
-      }
-      bgCtx.fillStyle = bgGrad;
-      bgCtx.fillRect(0, 0, width, height);
-
-      if (mode === 'full') {
-        bgCtx.fillStyle = dark ? 'rgba(148, 163, 184, 0.07)' : 'rgba(99, 102, 241, 0.08)';
-        const step = 36;
-        for (let gx = (width % step) / 2; gx < width; gx += step) {
-          for (let gy = (height % step) / 2; gy < height; gy += step) {
-            bgCtx.fillRect(gx, gy, 1.2, 1.2);
-          }
-        }
-      }
-
-      cachedBgDark = dark;
-    };
-
     const resize = () => {
       width = container.clientWidth || 280;
       height = container.clientHeight || 240;
       dpr = Math.min(window.devicePixelRatio || 1, 2);
-      canvas.width = Math.floor(width * dpr);
-      canvas.height = Math.floor(height * dpr);
+      canvas.width = Math.max(1, Math.floor(width * dpr));
+      canvas.height = Math.max(1, Math.floor(height * dpr));
       canvas.style.width = `${width}px`;
       canvas.style.height = `${height}px`;
-      rebuildBgCache(isDarkRef.current);
       wake();
     };
 
@@ -452,16 +440,19 @@ export function NeuronGraph({
       const nCount = sNodes.length;
       if (nCount === 0) return 0;
 
+      const curSettings = settingsRef.current;
       const activeId = activeNoteIdRef.current;
       const dragId = draggingNodeIdRef.current;
-      const repulsion = mode === 'local' ? 2400 : 3400;
-      const springLen = mode === 'local' ? 78 : 112;
-      const gravity = mode === 'local' ? 0.032 : 0.016;
-      const cutoff = mode === 'local' ? 320 : 480;
+
+      const repulsion = (mode === 'local' ? 1900 : 2800) * curSettings.repelForce;
+      const springLen = curSettings.linkDistance;
+      const baseStiffness = 0.055 * curSettings.linkForce;
+      const gravity = (mode === 'local' ? 0.042 : 0.024) * curSettings.centerForce;
+      const cutoff = mode === 'local' ? 360 : 540;
       const cutoffSq = cutoff * cutoff;
       const cooling = dragId !== null ? 1.0 : coolingRef.current;
 
-      // Pairwise Coulomb repulsion with spatial distance cutoff
+      // 1. Pairwise Coulomb repulsion
       for (let i = 0; i < nCount; i++) {
         const a = sNodes[i];
         for (let j = i + 1; j < nCount; j++) {
@@ -471,13 +462,13 @@ export function NeuronGraph({
           let distSq = dx * dx + dy * dy;
           if (distSq > cutoffSq) continue;
           if (distSq < 1) {
-            dx = (Math.random() - 0.5) * 2;
-            dy = (Math.random() - 0.5) * 2;
-            distSq = 1;
+            dx = ((i * 17 + j * 31) % 7) - 3 || 1;
+            dy = ((i * 13 + j * 29) % 7) - 3 || -1;
+            distSq = dx * dx + dy * dy;
           }
           const rawForce = repulsion / distSq;
-          if (rawForce < 0.01) continue;
-          const force = Math.min(rawForce, 22) * cooling;
+          if (rawForce < 0.008) continue;
+          const force = Math.min(rawForce, 20) * cooling;
           const dist = Math.sqrt(distSq);
           const fx = (dx / dist) * force;
           const fy = (dy / dist) * force;
@@ -488,15 +479,15 @@ export function NeuronGraph({
         }
       }
 
-      // Hooke spring attraction along edges
+      // 2. Hooke spring attraction along edges
       for (const e of sEdges) {
         const dx = e.target.x - e.source.x;
         const dy = e.target.y - e.source.y;
         const dist = Math.sqrt(dx * dx + dy * dy) || 1;
-        const targetDist = e.type === 'wikilink' ? springLen : springLen * 1.25;
-        const stiffness = (e.type === 'wikilink' ? 0.035 : 0.014) * cooling;
+        const targetDist = e.type === 'folder' ? springLen * 1.25 : springLen;
+        const stiffness = (e.type === 'folder' ? baseStiffness * 0.45 : baseStiffness) * cooling;
         const displacement = dist - targetDist;
-        if (Math.abs(displacement) < 0.25) continue;
+        if (Math.abs(displacement) < 0.2) continue;
         const fx = (dx / dist) * displacement * stiffness;
         const fy = (dy / dist) * displacement * stiffness;
         e.source.vx += fx;
@@ -505,7 +496,7 @@ export function NeuronGraph({
         e.target.vy -= fy;
       }
 
-      // Gentle pull toward center (keeps active node anchored gently near center in local mode)
+      // 3. Center pull & velocity integration
       let totalKinetic = 0;
       for (const node of sNodes) {
         if (dragId === node.data.id) {
@@ -513,24 +504,23 @@ export function NeuronGraph({
           node.vy = 0;
           continue;
         }
-        const pull = (mode === 'local' && node.data.id === activeId ? gravity * 3.5 : gravity) * cooling;
+        const pull =
+          (mode === 'local' && node.data.id === activeId ? gravity * 3.8 : gravity) * cooling;
         node.vx -= node.x * pull;
         node.vy -= node.y * pull;
 
-        // Velocity damping
-        node.vx *= 0.82;
-        node.vy *= 0.82;
+        node.vx *= 0.8;
+        node.vy *= 0.8;
 
-        // Cap per-step displacement
         const speed = Math.sqrt(node.vx * node.vx + node.vy * node.vy);
-        if (speed < 0.005) {
+        if (speed < 0.004) {
           node.vx = 0;
           node.vy = 0;
           continue;
         }
-        if (speed > 18) {
-          node.vx = (node.vx / speed) * 18;
-          node.vy = (node.vy / speed) * 18;
+        if (speed > 16) {
+          node.vx = (node.vx / speed) * 16;
+          node.vy = (node.vy / speed) * 16;
         }
         node.x += node.vx;
         node.y += node.vy;
@@ -544,20 +534,19 @@ export function NeuronGraph({
       return totalKinetic / nCount;
     };
 
-    const draw = (timeMs: number, animatePulse: boolean) => {
+    const draw = () => {
       const dark = isDarkRef.current;
+      const palette = dark ? OBSIDIAN_PALETTE.dark : OBSIDIAN_PALETTE.light;
       const activeId = activeNoteIdRef.current;
       const adjacency = adjacencyRef.current;
-
-      if (cachedBgDark !== dark) {
-        rebuildBgCache(dark);
-      }
+      const curSettings = settingsRef.current;
 
       ctx.save();
-      // Blit cached cosmic gradient + dot grid
-      ctx.setTransform(1, 0, 0, 1, 0, 0);
-      ctx.drawImage(bgCanvas, 0, 0);
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+      // Clean flat Obsidian background
+      ctx.fillStyle = palette.bg;
+      ctx.fillRect(0, 0, width, height);
 
       const { x: panX, y: panY, scale } = transformRef.current;
       ctx.translate(width / 2 + panX, height / 2 + panY);
@@ -565,13 +554,10 @@ export function NeuronGraph({
 
       const focusId = hoveredIdRef.current;
       const focusNeighbors = focusId ? adjacency.get(focusId) ?? new Set<string>() : null;
-      const pulseT = (timeMs * 0.00038) % 1;
-      const pulseSprite = dark ? pulseSpriteDark : pulseSpriteLight;
-      const pulseRadius = 5.5;
 
-      // 1. Draw synaptic axon curves
+      // 1. Crisp straight Obsidian edges (optionally with arrowheads)
+      const baseLineWidth = (1.0 / Math.max(0.65, Math.sqrt(scale))) * curSettings.linkThickness;
       for (const edge of simEdgesRef.current) {
-        const isWiki = edge.type === 'wikilink';
         const isHighlighted =
           !focusId ||
           edge.source.data.id === focusId ||
@@ -581,224 +567,187 @@ export function NeuronGraph({
         const sy = edge.source.y;
         const tx = edge.target.x;
         const ty = edge.target.y;
-        const mx = (sx + tx) / 2;
-        const my = (sy + ty) / 2;
-        const dx = tx - sx;
-        const dy = ty - sy;
-        const curveFactor = isWiki ? 0.12 : 0.06;
-        const cx = mx - dy * curveFactor;
-        const cy = my + dx * curveFactor;
 
         ctx.save();
         ctx.beginPath();
         ctx.moveTo(sx, sy);
-        ctx.quadraticCurveTo(cx, cy, tx, ty);
+        ctx.lineTo(tx, ty);
 
-        if (isWiki) {
-          ctx.lineWidth = focusId && isHighlighted ? 2.1 : 1.35;
-          if (focusId && !isHighlighted) {
-            ctx.strokeStyle = dark ? 'rgba(129, 140, 248, 0.08)' : 'rgba(79, 70, 229, 0.08)';
-          } else {
-            ctx.strokeStyle = dark
-              ? focusId
-                ? 'rgba(129, 140, 248, 0.78)'
-                : 'rgba(129, 140, 248, 0.42)'
-              : focusId
-                ? 'rgba(79, 70, 229, 0.75)'
-                : 'rgba(79, 70, 229, 0.36)';
-          }
-          ctx.stroke();
-
-          // Animated synaptic light pulse using cached sprite (only when actively animating)
-          if (animatePulse && isHighlighted && focusId) {
-            const t = (pulseT + edge.phaseOffset) % 1;
-            const inv = 1 - t;
-            const px = inv * inv * sx + 2 * inv * t * cx + t * t * tx;
-            const py = inv * inv * sy + 2 * inv * t * cy + t * t * ty;
-            ctx.drawImage(
-              pulseSprite,
-              px - pulseRadius,
-              py - pulseRadius,
-              pulseRadius * 2,
-              pulseRadius * 2,
-            );
-          }
-        } else {
-          // Subtle dashed implicit folder/tag cluster link
-          ctx.setLineDash([3, 4]);
-          ctx.lineWidth = 0.9;
+        if (edge.type === 'folder') {
+          ctx.setLineDash([2.5, 3.5]);
+          ctx.lineWidth = Math.max(0.6, baseLineWidth * 0.8);
           ctx.strokeStyle =
             focusId && !isHighlighted
-              ? dark
-                ? 'rgba(148, 163, 184, 0.04)'
-                : 'rgba(100, 116, 139, 0.04)'
-              : dark
-                ? 'rgba(148, 163, 184, 0.16)'
-                : 'rgba(100, 116, 139, 0.2)';
-          ctx.stroke();
+              ? palette.edgeDimmed
+              : focusId
+                ? palette.edgeHighlight
+                : palette.edgeFolder;
+        } else {
+          ctx.lineWidth = focusId && isHighlighted ? baseLineWidth * 1.35 : baseLineWidth;
+          ctx.strokeStyle =
+            focusId && !isHighlighted
+              ? palette.edgeDimmed
+              : focusId
+                ? palette.edgeHighlight
+                : palette.edgeDefault;
+        }
+        ctx.stroke();
+
+        // Optional Obsidian directional arrows on wikilink/tag edges
+        if (curSettings.showArrows && edge.type !== 'folder') {
+          const dx = tx - sx;
+          const dy = ty - sy;
+          const dist = Math.hypot(dx, dy);
+          const targetR = edge.target.radius + 2.5;
+          if (dist > targetR + 6) {
+            const ux = dx / dist;
+            const uy = dy / dist;
+            const tipX = tx - ux * targetR;
+            const tipY = ty - uy * targetR;
+            const arrowLen = Math.max(4.5, 5.5 * Math.sqrt(curSettings.linkThickness));
+            const arrowHalfW = arrowLen * 0.45;
+            const baseX = tipX - ux * arrowLen;
+            const baseY = tipY - uy * arrowLen;
+            ctx.beginPath();
+            ctx.moveTo(tipX, tipY);
+            ctx.lineTo(baseX - uy * arrowHalfW, baseY + ux * arrowHalfW);
+            ctx.lineTo(baseX + uy * arrowHalfW, baseY - ux * arrowHalfW);
+            ctx.closePath();
+            ctx.fillStyle = ctx.strokeStyle;
+            ctx.fill();
+          }
         }
         ctx.restore();
       }
 
-      // 2. Draw glowing neuron nodes + labels
-      const nodeCount = simNodesRef.current.length;
+      // 2. Crisp flat Obsidian nodes
+      const labelQueue: Array<{
+        node: SimNode;
+        isEmphasized: boolean;
+        dimmed: boolean;
+        opacity: number;
+      }> = [];
+
       for (const node of simNodesRef.current) {
         const isActive = node.data.id === activeId;
         const isHovered = node.data.id === focusId;
         const isNeighbor = Boolean(focusNeighbors?.has(node.data.id));
         const dimmed = Boolean(focusId && !isHovered && !isNeighbor);
-        const palette = PARA_COLORS[node.data.para_category];
+
+        let fillColor: string;
+        if (isHovered) {
+          fillColor = palette.nodeHover;
+        } else if (node.data.is_ghost) {
+          fillColor = palette.nodeGhostFill;
+        } else if (node.data.is_tag) {
+          fillColor = palette.nodeTag;
+        } else if (curSettings.colorByPara) {
+          fillColor = PARA_COLORS[node.data.para_category]?.fill ?? palette.nodeDefault;
+        } else if (isActive) {
+          fillColor = palette.nodeActive;
+        } else {
+          fillColor = palette.nodeDefault;
+        }
 
         ctx.save();
         ctx.globalAlpha = dimmed ? 0.16 : 1;
 
-        // Pre-rendered outer synaptic glow halo sprite
-        if (!node.data.is_ghost) {
-          const haloRadius = node.radius * (isHovered || isActive ? 3.2 : 2.3);
-          const sprite = haloSprites[node.data.para_category] ?? haloSprites.other;
-          ctx.drawImage(
-            sprite,
-            node.x - haloRadius,
-            node.y - haloRadius,
-            haloRadius * 2,
-            haloRadius * 2,
-          );
-        }
-
-        // Active note outer ring (static when settled/reduced-motion, pulsing only during active animation)
-        if (isActive) {
-          const pulseDelta = animatePulse ? Math.sin(timeMs * 0.004) * 1.4 : 0;
-          const ringR = node.radius + 4 + pulseDelta;
+        // Subtle crisp outline ring for active or hovered node
+        if (isActive || isHovered) {
           ctx.beginPath();
-          ctx.arc(node.x, node.y, ringR, 0, Math.PI * 2);
-          ctx.strokeStyle = dark ? 'rgba(255, 255, 255, 0.72)' : palette.fill;
-          ctx.lineWidth = 1.5;
+          ctx.arc(node.x, node.y, node.radius + 2.4 / Math.max(0.75, Math.sqrt(scale)), 0, Math.PI * 2);
+          ctx.strokeStyle = isHovered ? palette.ringHover : palette.ringActive;
+          ctx.lineWidth = 1.4 / Math.max(0.75, Math.sqrt(scale));
           ctx.stroke();
         }
 
-        // Neuron soma body
+        // Flat Obsidian node circle
         ctx.beginPath();
         ctx.arc(node.x, node.y, node.radius, 0, Math.PI * 2);
+        ctx.fillStyle = fillColor;
+        ctx.fill();
+
         if (node.data.is_ghost) {
-          ctx.setLineDash([2.5, 2.5]);
-          ctx.fillStyle = dark ? 'rgba(148, 163, 184, 0.12)' : 'rgba(100, 116, 139, 0.1)';
-          ctx.fill();
-          ctx.strokeStyle = dark ? 'rgba(148, 163, 184, 0.65)' : 'rgba(100, 116, 139, 0.65)';
-          ctx.lineWidth = 1.3;
+          ctx.strokeStyle = palette.nodeGhostStroke;
+          ctx.lineWidth = 1 / Math.max(0.75, Math.sqrt(scale));
           ctx.stroke();
-        } else {
-          ctx.fillStyle = palette.fill;
-          ctx.fill();
-          ctx.beginPath();
-          ctx.arc(
-            node.x - node.radius * 0.26,
-            node.y - node.radius * 0.26,
-            Math.max(1.5, node.radius * 0.34),
-            0,
-            Math.PI * 2,
-          );
-          ctx.fillStyle = 'rgba(255, 255, 255, 0.55)';
-          ctx.fill();
         }
 
-        // Crisp node label
-        const showLabel =
-          mode === 'local' ||
-          isHovered ||
-          isActive ||
-          isNeighbor ||
-          node.data.link_count >= 2 ||
-          nodeCount <= 28 ||
-          scale >= 1.15;
+        ctx.restore();
 
-        if (showLabel) {
-          const label =
-            node.data.title.length > 26
-              ? `${node.data.title.slice(0, 25).trimEnd()}…`
-              : node.data.title;
-          ctx.font = `${isHovered || isActive ? '600' : '500'} ${mode === 'local' ? 10.5 : 11}px system-ui, -apple-system, sans-serif`;
-          ctx.textAlign = 'center';
-          ctx.textBaseline = 'top';
-          ctx.fillStyle = dark
-            ? isHovered || isActive
-              ? '#f8fafc'
-              : 'rgba(226, 232, 240, 0.82)'
-            : isHovered || isActive
-              ? '#0f172a'
-              : 'rgba(30, 41, 59, 0.85)';
-          ctx.fillText(label, node.x, node.y + node.radius + 5);
+        // Queue labels to draw cleanly on top of all nodes
+        const isEmphasized = isHovered || isActive || isNeighbor;
+        const opacity = computeLabelOpacity(
+          scale,
+          curSettings.textFadeThreshold,
+          isEmphasized,
+          mode === 'local',
+        );
+        if (opacity > 0.03) {
+          labelQueue.push({ node, isEmphasized, dimmed, opacity });
         }
+      }
 
+      // 3. Draw crisp Obsidian node labels on top
+      const fontSize = Math.max(9.5, Math.min(12.5, 11 / Math.pow(scale, 0.25)));
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'top';
+
+      for (const item of labelQueue) {
+        const { node, isEmphasized, dimmed, opacity } = item;
+        const isHovered = node.data.id === focusId;
+        const isActive = node.data.id === activeId;
+        const maxLen = isHovered ? 44 : 26;
+        const label =
+          node.data.title.length > maxLen
+            ? `${node.data.title.slice(0, maxLen - 1).trimEnd()}…`
+            : node.data.title;
+
+        ctx.save();
+        ctx.globalAlpha = dimmed ? 0.12 : opacity;
+        ctx.font = `${isHovered || isActive ? '600' : '400'} ${fontSize}px Inter, system-ui, -apple-system, sans-serif`;
+        ctx.fillStyle = isHovered || isActive || isEmphasized ? palette.labelStrong : palette.labelDefault;
+        ctx.fillText(label, node.x, node.y + node.radius + 4 / Math.max(0.7, Math.sqrt(scale)));
         ctx.restore();
       }
 
       ctx.restore();
     };
 
-    const clearPulseTimer = () => {
-      if (pulseTimerId !== null) {
-        window.clearTimeout(pulseTimerId);
-        pulseTimerId = null;
-      }
-    };
-
-    const tick = (timeMs: number) => {
+    const tick = () => {
       if (disposed) return;
       rafId = null;
 
       const isDragging = draggingNodeIdRef.current !== null;
-      const physicsActive = (energyRef.current > 0.04 && coolingRef.current > 0.04) || isDragging;
+      const physicsActive = (energyRef.current > 0.035 && coolingRef.current > 0.035) || isDragging;
       if (physicsActive) {
-        const avgSpeed = stepPhysics();
+        const steps = reducedMotionRef.current ? 4 : 1;
+        let avgSpeed = 0;
+        for (let i = 0; i < steps; i++) {
+          avgSpeed = stepPhysics();
+        }
         energyRef.current = isDragging ? 0.5 : Math.max(avgSpeed, energyRef.current * 0.92);
-        if (avgSpeed < 0.04 && !isDragging) {
+        if (avgSpeed < 0.035 && !isDragging) {
           energyRef.current = Math.min(energyRef.current, avgSpeed);
         }
       }
 
-      const focusId = hoveredIdRef.current;
-      const canAnimateHoverPulse =
-        mode === 'full' &&
-        !reducedMotionRef.current &&
-        focusId !== null &&
-        simEdgesRef.current.some(
-          (e) =>
-            e.type === 'wikilink' &&
-            (e.source.data.id === focusId || e.target.data.id === focusId),
-        );
+      draw();
 
       const stillPhysics =
-        (energyRef.current > 0.04 && coolingRef.current > 0.04) || draggingNodeIdRef.current !== null;
-
-      draw(timeMs, canAnimateHoverPulse || (stillPhysics && !reducedMotionRef.current));
-
+        (energyRef.current > 0.035 && coolingRef.current > 0.035) ||
+        draggingNodeIdRef.current !== null;
       if (stillPhysics) {
-        clearPulseTimer();
         rafId = requestAnimationFrame(tick);
-      } else if (canAnimateHoverPulse) {
-        // Optional ~20fps throttled hover pulse strictly in Full mode when reduced-motion is off
-        clearPulseTimer();
-        pulseTimerId = window.setTimeout(() => {
-          pulseTimerId = null;
-          if (!disposed && rafId === null) {
-            rafId = requestAnimationFrame(tick);
-          }
-        }, 50);
-      } else {
-        // Cleanly sleep at 0% CPU
-        clearPulseTimer();
       }
     };
 
     const wake = () => {
-      if (disposed) return;
-      clearPulseTimer();
-      if (rafId !== null) return;
+      if (disposed || rafId !== null) return;
       rafId = requestAnimationFrame(tick);
     };
     wakeRef.current = wake;
 
-    // Native non-passive wheel listener to zoom around cursor without console warnings or panel scroll
     const onNativeWheel = (e: WheelEvent) => {
       e.preventDefault();
       const rect = canvas.getBoundingClientRect();
@@ -834,7 +783,6 @@ export function NeuronGraph({
       ro.disconnect();
       canvas.removeEventListener('wheel', onNativeWheel);
       reducedMotionMq.removeEventListener('change', onReducedMotionChange);
-      clearPulseTimer();
       if (rafId !== null) cancelAnimationFrame(rafId);
     };
   }, [mode]);
@@ -852,7 +800,7 @@ export function NeuronGraph({
   };
 
   const hitTestNode = (worldX: number, worldY: number): SimNode | null => {
-    const hitPad = 6 / transformRef.current.scale;
+    const hitPad = 7 / transformRef.current.scale;
     for (let i = simNodesRef.current.length - 1; i >= 0; i--) {
       const node = simNodesRef.current[i];
       const dx = worldX - node.x;
@@ -865,7 +813,11 @@ export function NeuronGraph({
     return null;
   };
 
-  const activateNode = (node: GraphNode) => {
+  const activateNode = (node: ObsidianGraphNode) => {
+    if (node.is_tag) {
+      onSelectTag?.(node.title);
+      return;
+    }
     if (node.is_ghost) {
       onCreateGhostNote(node.title);
     } else {
@@ -885,11 +837,12 @@ export function NeuronGraph({
   };
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
     activePointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
     try {
       e.currentTarget.setPointerCapture(e.pointerId);
     } catch {
-      // Ignore if pointer capture is unsupported or already released
+      // Ignore unsupported pointer capture
     }
 
     if (activePointersRef.current.size >= 2) {
@@ -1060,16 +1013,14 @@ export function NeuronGraph({
     }
   };
 
-  const previewNode = selectedMobileNode ?? hoveredNode;
+  const controlBtnClass = isDark
+    ? 'border-white/10 bg-[#252528]/90 text-zinc-300 hover:bg-[#303035] hover:text-white'
+    : 'border-zinc-300/80 bg-white/90 text-zinc-600 hover:bg-zinc-100 hover:text-zinc-900';
 
   return (
     <div
       ref={containerRef}
-      className={`relative overflow-hidden select-none ${
-        mode === 'local'
-          ? 'h-56 w-full rounded-xl border border-[var(--border-subtle)]'
-          : 'h-full w-full'
-      }`}
+      className={`relative h-full w-full overflow-hidden select-none ${className ?? ''}`}
     >
       <canvas
         ref={canvasRef}
@@ -1085,134 +1036,187 @@ export function NeuronGraph({
             wakeRef.current();
           }
         }}
-        className="block h-full w-full touch-none cursor-grab active:cursor-grabbing"
+        className={`block h-full w-full touch-none ${
+          hoveredNode ? 'cursor-pointer' : 'cursor-grab active:cursor-grabbing'
+        }`}
       />
 
-      {/* Corner quick controls */}
-      <div className="absolute right-2 top-2 flex items-center gap-1">
-        <button
-          type="button"
-          onClick={resetCamera}
-          title="Reset tampilan neuron"
-          aria-label="Reset graph zoom"
-          className={`rounded-lg border p-1.5 backdrop-blur-sm transition ${
-            isDark
-              ? 'border-white/10 bg-black/45 text-slate-200 hover:bg-black/65'
-              : 'border-slate-300/70 bg-white/80 text-slate-700 hover:bg-white'
-          }`}
-        >
-          <RotateCcw className="h-3.5 w-3.5" />
-        </button>
-        {mode === 'local' && onExpandFull && (
-          <button
-            type="button"
-            onClick={onExpandFull}
-            title="Buka Full Neural Map (Ctrl+Shift+G)"
-            aria-label="Open full neural map"
-            className={`rounded-lg border p-1.5 backdrop-blur-sm transition ${
-              isDark
-                ? 'border-white/10 bg-black/45 text-slate-200 hover:bg-black/65'
-                : 'border-slate-300/70 bg-white/80 text-slate-700 hover:bg-white'
-            }`}
-          >
-            <Maximize2 className="h-3.5 w-3.5" />
-          </button>
-        )}
-      </div>
-
-      {/* Empty graph hint */}
-      {visibleNodes.length === 0 && (
-        <div
-          className={`pointer-events-none absolute inset-0 flex items-center justify-center p-4 text-center text-xs ${
-            isDark ? 'text-slate-400' : 'text-slate-500'
-          }`}
-        >
-          Belum ada neuron catatan untuk ditampilkan.
-        </div>
-      )}
-
-      {/* Floating Hover / Tap Inspection Card */}
-      {previewNode && (
-        <div
-          className={`absolute bottom-2.5 left-2.5 right-2.5 z-10 rounded-xl border p-3 shadow-2xl backdrop-blur-md ${
-            isDark
-              ? 'border-white/15 bg-slate-950/88 text-slate-100'
-              : 'border-slate-200/90 bg-white/92 text-slate-900'
-          } ${mode === 'full' ? 'max-w-sm' : ''}`}
-        >
-          <div className="flex items-start justify-between gap-2">
-            <div className="min-w-0 flex-1">
-              <div className="flex items-center gap-2">
-                <span
-                  className="h-2.5 w-2.5 shrink-0 rounded-full"
-                  style={{
-                    backgroundColor: previewNode.is_ghost
-                      ? 'transparent'
-                      : PARA_COLORS[previewNode.para_category].fill,
-                    border: previewNode.is_ghost ? '1.5px dashed #94a3b8' : 'none',
-                    boxShadow: previewNode.is_ghost
-                      ? 'none'
-                      : `0 0 8px ${PARA_COLORS[previewNode.para_category].glow}`,
-                  }}
-                />
-                <span className="truncate text-xs font-semibold">
-                  {previewNode.title}
-                </span>
-              </div>
-              <div
-                className={`mt-1 flex flex-wrap items-center gap-1.5 text-[10px] ${
-                  isDark ? 'text-slate-400' : 'text-slate-500'
-                }`}
-              >
-                <span
-                  className="rounded-full px-1.5 py-0.5 font-medium"
-                  style={{
-                    backgroundColor: PARA_COLORS[previewNode.para_category].badgeBg,
-                    color: PARA_COLORS[previewNode.para_category].badgeText,
-                  }}
-                >
-                  {previewNode.is_ghost
-                    ? 'Ghost Link'
-                    : PARA_COLORS[previewNode.para_category].label}
-                </span>
-                {previewNode.folder_path && (
-                  <span className="inline-flex items-center gap-0.5 truncate">
-                    <Folder className="h-2.5 w-2.5" />
-                    {previewNode.folder_path}
-                  </span>
-                )}
-                <span>• {previewNode.link_count} koneksi</span>
-              </div>
-            </div>
-            {selectedMobileNode && (
+      {/* Top-Right Obsidian Floating Controls (Gear + Settings Drawer) */}
+      <div className="pointer-events-none absolute right-2.5 top-2.5 z-20 flex max-h-[calc(100%-3.5rem)] flex-col items-end gap-2">
+        {!settingsOpen ? (
+          <div className="pointer-events-auto flex items-center gap-1">
+            {mode === 'local' && onExpandFull && (
               <button
                 type="button"
-                onClick={() => activateNode(previewNode)}
-                className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-indigo-500 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-indigo-600"
+                onClick={onExpandFull}
+                title="Open global graph view (Ctrl+Shift+G)"
+                aria-label="Open global graph view"
+                className={`rounded-md border p-1.5 shadow-xs backdrop-blur-sm transition-colors ${controlBtnClass}`}
               >
-                {previewNode.is_ghost ? (
-                  <>
-                    <FilePlus2 className="h-3 w-3" />
-                    Buat
-                  </>
-                ) : (
-                  <>
-                    <ExternalLink className="h-3 w-3" />
-                    Buka
-                  </>
-                )}
+                <Maximize2 className="h-3.5 w-3.5" />
+              </button>
+            )}
+            {onToggleSettings && (
+              <button
+                type="button"
+                onClick={onToggleSettings}
+                title="Open graph settings"
+                aria-label="Open graph settings"
+                aria-expanded={settingsOpen}
+                className={`rounded-md border p-1.5 shadow-xs backdrop-blur-sm transition-colors ${controlBtnClass}`}
+              >
+                <Settings2 className="h-3.5 w-3.5" />
               </button>
             )}
           </div>
-          {previewNode.excerpt && (
-            <p
-              className={`mt-1.5 line-clamp-2 text-[11px] leading-relaxed ${
-                isDark ? 'text-slate-300' : 'text-slate-600'
-              }`}
-            >
-              {previewNode.excerpt}
-            </p>
+        ) : (
+          <div className="pointer-events-auto flex max-h-full overflow-hidden">{settingsPanel}</div>
+        )}
+      </div>
+
+      {/* Bottom-Right Minimal Zoom & Fit Pill */}
+      <div
+        className={`absolute bottom-2.5 right-2.5 z-10 flex items-center gap-0.5 rounded-md border p-0.5 shadow-xs backdrop-blur-sm ${
+          isDark
+            ? 'border-white/10 bg-[#252528]/90 text-zinc-300'
+            : 'border-zinc-300/80 bg-white/90 text-zinc-600'
+        }`}
+      >
+        <button
+          type="button"
+          onClick={() => zoomBy(0.84)}
+          title="Zoom out"
+          aria-label="Zoom out"
+          className={`rounded p-1 transition-colors ${
+            isDark ? 'hover:bg-white/10 hover:text-white' : 'hover:bg-zinc-100 hover:text-zinc-900'
+          }`}
+        >
+          <Minus className="h-3.5 w-3.5" />
+        </button>
+        <button
+          type="button"
+          onClick={() => zoomBy(1.19)}
+          title="Zoom in"
+          aria-label="Zoom in"
+          className={`rounded p-1 transition-colors ${
+            isDark ? 'hover:bg-white/10 hover:text-white' : 'hover:bg-zinc-100 hover:text-zinc-900'
+          }`}
+        >
+          <Plus className="h-3.5 w-3.5" />
+        </button>
+        <button
+          type="button"
+          onClick={fitView}
+          title="Fit graph to view"
+          aria-label="Fit graph to view"
+          className={`rounded p-1 transition-colors ${
+            isDark ? 'hover:bg-white/10 hover:text-white' : 'hover:bg-zinc-100 hover:text-zinc-900'
+          }`}
+        >
+          <Crosshair className="h-3.5 w-3.5" />
+        </button>
+      </div>
+
+      {/* Empty state */}
+      {visibleNodes.length === 0 && (
+        <div
+          className={`pointer-events-none absolute inset-0 flex items-center justify-center p-4 text-center text-xs ${
+            isDark ? 'text-zinc-500' : 'text-zinc-400'
+          }`}
+        >
+          No matching notes in graph.
+        </div>
+      )}
+
+      {/* Subtle Obsidian Desktop Hover Status Pill (non-intrusive, bottom-left) */}
+      {hoveredNode && !selectedMobileNode && (
+        <div
+          className={`pointer-events-none absolute bottom-2.5 left-2.5 z-10 flex max-w-[65%] items-center gap-2 rounded-md border px-2.5 py-1 text-[11px] shadow-sm backdrop-blur-md ${
+            isDark
+              ? 'border-white/10 bg-[#252528]/90 text-zinc-200'
+              : 'border-zinc-200 bg-white/92 text-zinc-800'
+          }`}
+        >
+          <span
+            className="h-2 w-2 shrink-0 rounded-full"
+            style={{
+              backgroundColor: hoveredNode.is_tag
+                ? '#4ade80'
+                : hoveredNode.is_ghost
+                  ? '#71717a'
+                  : settings.colorByPara
+                    ? PARA_COLORS[hoveredNode.para_category].fill
+                    : '#a882ff',
+            }}
+          />
+          <span className="truncate font-medium">{hoveredNode.title}</span>
+          {hoveredNode.folder_path && (
+            <span className="hidden truncate text-[10px] opacity-65 sm:inline">
+              {hoveredNode.folder_path}
+            </span>
           )}
+          <span className="shrink-0 text-[10px] opacity-60">
+            · {hoveredNode.is_ghost ? 'unresolved' : `${hoveredNode.link_count} links`}
+          </span>
+        </div>
+      )}
+
+      {/* Mobile Touch Preview Card (only shown when tapping a node on touch screens) */}
+      {selectedMobileNode && (
+        <div
+          className={`absolute bottom-12 left-2.5 right-2.5 z-10 rounded-lg border p-2.5 shadow-xl backdrop-blur-md ${
+            isDark
+              ? 'border-white/12 bg-[#232327]/95 text-zinc-100'
+              : 'border-zinc-200 bg-white/95 text-zinc-900'
+          } ${mode === 'full' ? 'max-w-xs' : ''}`}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-1.5">
+                <span
+                  className="h-2 w-2 shrink-0 rounded-full"
+                  style={{
+                    backgroundColor: selectedMobileNode.is_tag
+                      ? '#4ade80'
+                      : selectedMobileNode.is_ghost
+                        ? '#71717a'
+                        : settings.colorByPara
+                          ? PARA_COLORS[selectedMobileNode.para_category].fill
+                          : '#a882ff',
+                  }}
+                />
+                <span className="truncate text-xs font-semibold">{selectedMobileNode.title}</span>
+              </div>
+              <div className="mt-0.5 flex items-center gap-1.5 text-[10px] opacity-65">
+                {selectedMobileNode.folder_path && (
+                  <span className="inline-flex items-center gap-0.5 truncate">
+                    <Folder className="h-2.5 w-2.5" />
+                    {selectedMobileNode.folder_path}
+                  </span>
+                )}
+                <span>{selectedMobileNode.link_count} links</span>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => activateNode(selectedMobileNode)}
+              className="inline-flex shrink-0 items-center gap-1 rounded-md bg-[#7c3aed] px-2.5 py-1 text-[11px] font-medium text-white hover:bg-[#6d28d9]"
+            >
+              {selectedMobileNode.is_tag ? (
+                <>Filter</>
+              ) : selectedMobileNode.is_ghost ? (
+                <>
+                  <FilePlus2 className="h-3 w-3" />
+                  Create
+                </>
+              ) : (
+                <>
+                  <ExternalLink className="h-3 w-3" />
+                  Open
+                </>
+              )}
+            </button>
+          </div>
         </div>
       )}
     </div>

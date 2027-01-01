@@ -65,7 +65,8 @@ function downloadBlob(blob: Blob, filename: string) {
   a.href = url;
   a.download = filename;
   a.click();
-  URL.revokeObjectURL(url);
+  // Defer revocation so Safari/iOS finishes initiating the download
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 function parseSvgDimensions(svgString: string): { width: number; height: number } {
@@ -80,10 +81,14 @@ function parseSvgDimensions(svgString: string): { width: number; height: number 
         return { width: Math.ceil(parts[2]), height: Math.ceil(parts[3]) };
       }
     }
-    const w = parseFloat(svgEl.getAttribute('width') || '');
-    const h = parseFloat(svgEl.getAttribute('height') || '');
-    if (Number.isFinite(w) && w > 0 && Number.isFinite(h) && h > 0) {
-      return { width: Math.ceil(w), height: Math.ceil(h) };
+    const rawW = (svgEl.getAttribute('width') || '').trim();
+    const rawH = (svgEl.getAttribute('height') || '').trim();
+    if (!rawW.endsWith('%') && !rawH.endsWith('%')) {
+      const w = parseFloat(rawW);
+      const h = parseFloat(rawH);
+      if (Number.isFinite(w) && w > 0 && Number.isFinite(h) && h > 0) {
+        return { width: Math.ceil(w), height: Math.ceil(h) };
+      }
     }
   } catch {
     // Fallback below
@@ -166,7 +171,10 @@ export function MermaidPreview({ code, onToast }: MermaidPreviewProps) {
     if (!svgHtml) return;
     const { width, height } = parseSvgDimensions(svgHtml);
     const pad = 24;
-    const scale = 2;
+    const rawW = width + pad * 2;
+    const rawH = height + pad * 2;
+    const maxDim = Math.max(rawW, rawH, 1);
+    const scale = Math.min(2, 4096 / maxDim);
     const img = new Image();
     const svgBlob = new Blob([svgHtml], { type: 'image/svg+xml;charset=utf-8' });
     const url = URL.createObjectURL(svgBlob);
@@ -174,8 +182,8 @@ export function MermaidPreview({ code, onToast }: MermaidPreviewProps) {
     img.onload = () => {
       try {
         const canvas = document.createElement('canvas');
-        canvas.width = (width + pad * 2) * scale;
-        canvas.height = (height + pad * 2) * scale;
+        canvas.width = Math.max(1, Math.round(rawW * scale));
+        canvas.height = Math.max(1, Math.round(rawH * scale));
         const ctx = canvas.getContext('2d');
         if (!ctx) {
           onToast?.('Failed to create PNG canvas');
@@ -183,7 +191,7 @@ export function MermaidPreview({ code, onToast }: MermaidPreviewProps) {
         }
         ctx.scale(scale, scale);
         ctx.fillStyle = isDark ? '#14181d' : '#ffffff';
-        ctx.fillRect(0, 0, width + pad * 2, height + pad * 2);
+        ctx.fillRect(0, 0, rawW, rawH);
         ctx.drawImage(img, pad, pad, width, height);
         canvas.toBlob((blob) => {
           if (!blob) {
@@ -270,10 +278,16 @@ export function MermaidPreview({ code, onToast }: MermaidPreviewProps) {
             <pre className="m-0 overflow-x-auto whitespace-pre-wrap">{errorMsg}</pre>
           </div>
         ) : svgHtml ? (
-          <div
-            className="osmium-mermaid-canvas flex min-h-[80px] justify-center [&_svg]:max-w-full [&_svg]:h-auto"
-            dangerouslySetInnerHTML={{ __html: svgHtml }}
-          />
+          fullscreenOpen ? (
+            <div className="flex min-h-[100px] items-center justify-center text-xs text-[var(--text-muted)]">
+              Diagram sedang ditampilkan di mode layar penuh…
+            </div>
+          ) : (
+            <div
+              className="osmium-mermaid-canvas flex min-h-[80px] justify-center [&_svg]:max-w-full [&_svg]:h-auto"
+              dangerouslySetInnerHTML={{ __html: svgHtml }}
+            />
+          )
         ) : (
           <div className="flex min-h-[100px] items-center justify-center text-xs text-[var(--text-muted)]">
             Memuat Mermaid renderer…
@@ -354,11 +368,13 @@ export function MermaidPreview({ code, onToast }: MermaidPreviewProps) {
           </div>
 
           <div className="flex-1 overflow-auto p-6">
-            <div
-              className="mx-auto flex w-fit min-w-full justify-center transition-transform duration-150"
-              style={{ transform: `scale(${zoom})`, transformOrigin: 'top center' }}
-              dangerouslySetInnerHTML={{ __html: svgHtml }}
-            />
+            {fullscreenOpen && (
+              <div
+                className="w-fit transition-transform duration-150"
+                style={{ transform: `scale(${zoom})`, transformOrigin: 'top left' }}
+                dangerouslySetInnerHTML={{ __html: svgHtml }}
+              />
+            )}
           </div>
         </div>
       </ModalDialog>

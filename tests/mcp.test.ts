@@ -146,10 +146,20 @@ function createInMemoryMcpEnv(overrides?: Partial<Env>) {
       return { results: rows };
     }
 
-    if (s.startsWith('SELECT id FROM folders WHERE parent_id = ? AND deleted_at IS NULL')) {
+    if (
+      s.startsWith('SELECT id FROM folders WHERE parent_id = ? AND deleted_at IS NULL') ||
+      s.startsWith('SELECT id, name FROM folders WHERE parent_id = ? AND deleted_at IS NULL')
+    ) {
       const rows = Array.from(folders.values())
         .filter((f) => f.parent_id === bound[0] && f.deleted_at === null)
-        .map((f) => ({ id: f.id }));
+        .map((f) => ({ id: f.id, name: f.name }));
+      return { results: rows };
+    }
+
+    if (s.startsWith('SELECT id, name FROM folders WHERE parent_id IS NULL AND deleted_at IS NULL')) {
+      const rows = Array.from(folders.values())
+        .filter((f) => f.parent_id === null && f.deleted_at === null)
+        .map((f) => ({ id: f.id, name: f.name }));
       return { results: rows };
     }
 
@@ -166,6 +176,19 @@ function createInMemoryMcpEnv(overrides?: Partial<Env>) {
         f.name = name;
         f.parent_id = parent_id;
         f.sort_order = sort_order;
+        f.updated_at = updated_at;
+        f.sync_seq = seq;
+      }
+      lastChanges = f ? 1 : 0;
+      return { results: [], changes: lastChanges };
+    }
+
+    if (s.startsWith('UPDATE folders SET name = ?, parent_id = ?, updated_at = ?')) {
+      const [name, parent_id, updated_at, id] = bound as [string, string | null, number, string];
+      const f = folders.get(id);
+      if (f) {
+        f.name = name;
+        f.parent_id = parent_id;
         f.updated_at = updated_at;
         f.sync_seq = seq;
       }

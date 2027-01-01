@@ -16,6 +16,7 @@ import {
   findOrCreateDailyNote,
   getFolderPathById,
   getNoteLinksReport,
+  isUniqueConstraintError,
   propagateNoteRenameLinks,
   syncNoteLinksForNote,
 } from '../utils/noteLinks';
@@ -607,6 +608,9 @@ async function callMcpTool(
     if (requiresWrite && !mcpScopes.includes('notes:write')) {
       return toolError('Insufficient scope: notes:write required');
     }
+    if (!requiresWrite && !mcpScopes.includes('notes:read')) {
+      return toolError('Insufficient scope: notes:read required');
+    }
   }
 
   switch (name) {
@@ -1124,12 +1128,33 @@ async function callMcpTool(
           .prepare('SELECT r2_key FROM attachments WHERE note_id = ?')
           .bind(noteId)
           .all<{ r2_key: string }>();
-        const keys = (attRows.results ?? []).map((r) => r.r2_key);
-        if (keys.length > 0) {
-          await env.R2_BUCKET.delete(keys);
-        }
+        const candidateKeys = (attRows.results ?? []).map((r) => r.r2_key);
+
         await clearNoteLinksForNote(db, noteId);
         await db.prepare('DELETE FROM notes WHERE id = ?').bind(noteId).run();
+
+        const unreferencedKeys: string[] = [];
+        for (const key of candidateKeys) {
+          const encoded = encodeURIComponent(key);
+          const [noteRef, revRef] = await db.batch([
+            db
+              .prepare(
+                'SELECT id FROM notes WHERE instr(content_md, ?) > 0 OR instr(content_md, ?) > 0 OR instr(content_json, ?) > 0 OR instr(content_json, ?) > 0 LIMIT 1',
+              )
+              .bind(key, encoded, key, encoded),
+            db
+              .prepare(
+                'SELECT id FROM note_revisions WHERE instr(content_md, ?) > 0 OR instr(content_md, ?) > 0 OR instr(content_json, ?) > 0 OR instr(content_json, ?) > 0 LIMIT 1',
+              )
+              .bind(key, encoded, key, encoded),
+          ]);
+          if ((noteRef.results?.length ?? 0) === 0 && (revRef.results?.length ?? 0) === 0) {
+            unreferencedKeys.push(key);
+          }
+        }
+        for (let i = 0; i < unreferencedKeys.length; i += 1000) {
+          await env.R2_BUCKET.delete(unreferencedKeys.slice(i, i + 1000));
+        }
         return toolOk({ deleted: true, permanent: true, note_id: noteId });
       }
 
@@ -1299,16 +1324,24 @@ async function callMcpTool(
       const now = Date.now();
       const id = crypto.randomUUID();
 
-      const [, , insertedRes] = await db.batch([
-        db.prepare('UPDATE sync_counter SET current_seq = current_seq + 1 WHERE id = 1'),
-        db
-          .prepare(
-            `INSERT INTO folders (id, name, parent_id, sort_order, sync_seq, created_at, updated_at, deleted_at)
-             VALUES (?, ?, ?, ?, (SELECT current_seq FROM sync_counter WHERE id = 1), ?, ?, NULL)`,
-          )
-          .bind(id, name, parentId, sortOrder, now, now),
-        db.prepare('SELECT * FROM folders WHERE id = ?').bind(id),
-      ]);
+      let insertedRes: D1Result<Record<string, unknown>>;
+      try {
+        [, , insertedRes] = await db.batch([
+          db.prepare('UPDATE sync_counter SET current_seq = current_seq + 1 WHERE id = 1'),
+          db
+            .prepare(
+              `INSERT INTO folders (id, name, parent_id, sort_order, sync_seq, created_at, updated_at, deleted_at)
+               VALUES (?, ?, ?, ?, (SELECT current_seq FROM sync_counter WHERE id = 1), ?, ?, NULL)`,
+            )
+            .bind(id, name, parentId, sortOrder, now, now),
+          db.prepare('SELECT * FROM folders WHERE id = ?').bind(id),
+        ]);
+      } catch (err) {
+        if (isUniqueConstraintError(err)) {
+          return toolError(`Folder "${name}" already exists in this parent folder`);
+        }
+        throw err;
+      }
 
       const created = insertedRes.results?.[0] as unknown as RawFolderRow;
       return toolOk({ created: true, folder: created });
@@ -1352,19 +1385,27 @@ async function callMcpTool(
           : existing.sort_order;
       const now = Date.now();
 
-      const [, , updatedRes] = await db.batch([
-        db.prepare('UPDATE sync_counter SET current_seq = current_seq + 1 WHERE id = 1'),
-        db
-          .prepare(
-            `UPDATE folders
-             SET name = ?, parent_id = ?, sort_order = ?,
-                 sync_seq = (SELECT current_seq FROM sync_counter WHERE id = 1),
-                 updated_at = ?
-             WHERE id = ?`,
-          )
-          .bind(nextName, nextParentId, nextSortOrder, now, folderId),
-        db.prepare('SELECT * FROM folders WHERE id = ?').bind(folderId),
-      ]);
+      let updatedRes: D1Result<Record<string, unknown>>;
+      try {
+        [, , updatedRes] = await db.batch([
+          db.prepare('UPDATE sync_counter SET current_seq = current_seq + 1 WHERE id = 1'),
+          db
+            .prepare(
+              `UPDATE folders
+               SET name = ?, parent_id = ?, sort_order = ?,
+                   sync_seq = (SELECT current_seq FROM sync_counter WHERE id = 1),
+                   updated_at = ?
+               WHERE id = ?`,
+            )
+            .bind(nextName, nextParentId, nextSortOrder, now, folderId),
+          db.prepare('SELECT * FROM folders WHERE id = ?').bind(folderId),
+        ]);
+      } catch (err) {
+        if (isUniqueConstraintError(err)) {
+          return toolError(`Folder "${nextName}" already exists in the target parent folder`);
+        }
+        throw err;
+      }
 
       const updated = updatedRes.results?.[0] as unknown as RawFolderRow;
       return toolOk({ updated: true, folder: updated });
@@ -1381,17 +1422,27 @@ async function callMcpTool(
       if (!existing) return toolError(`Folder not found: ${folderId}`);
 
       const now = Date.now();
-      const [childFoldersRes, folderNotesRes] = await db.batch([
+      const safeTargetParentId = await resolveValidFolderId(db, existing.parent_id);
+
+      const [childFoldersRes, folderNotesRes, targetSiblingsRes] = await db.batch([
         db
-          .prepare('SELECT id FROM folders WHERE parent_id = ? AND deleted_at IS NULL')
+          .prepare('SELECT id, name FROM folders WHERE parent_id = ? AND deleted_at IS NULL')
           .bind(folderId),
         db.prepare('SELECT id FROM notes WHERE folder_id = ?').bind(folderId),
+        safeTargetParentId === null
+          ? db.prepare('SELECT id, name FROM folders WHERE parent_id IS NULL AND deleted_at IS NULL')
+          : db
+              .prepare('SELECT id, name FROM folders WHERE parent_id = ? AND deleted_at IS NULL')
+              .bind(safeTargetParentId),
       ]);
-      const childFolderIds = ((childFoldersRes.results ?? []) as Array<{ id: string }>).map(
-        (r) => r.id,
-      );
+      const childFolders = (childFoldersRes.results ?? []) as Array<{ id: string; name: string }>;
       const affectedNoteIds = ((folderNotesRes.results ?? []) as Array<{ id: string }>).map(
         (r) => r.id,
+      );
+      const takenSiblingNames = new Set(
+        ((targetSiblingsRes.results ?? []) as Array<{ id: string; name: string }>)
+          .filter((s) => s.id !== folderId)
+          .map((s) => s.name.trim().toLowerCase()),
       );
 
       const statements: D1PreparedStatement[] = [
@@ -1406,17 +1457,26 @@ async function callMcpTool(
           .bind(now, now, folderId),
       ];
 
-      for (const childId of childFolderIds) {
+      for (const child of childFolders) {
+        let nextChildName = child.name.trim() || 'Folder';
+        if (takenSiblingNames.has(nextChildName.toLowerCase())) {
+          let suffix = 2;
+          while (takenSiblingNames.has(`${nextChildName} (${suffix})`.toLowerCase())) {
+            suffix++;
+          }
+          nextChildName = `${nextChildName} (${suffix})`.slice(0, 120);
+        }
+        takenSiblingNames.add(nextChildName.toLowerCase());
         statements.push(
           db.prepare('UPDATE sync_counter SET current_seq = current_seq + 1 WHERE id = 1'),
           db
             .prepare(
               `UPDATE folders
-               SET parent_id = ?, updated_at = ?,
+               SET name = ?, parent_id = ?, updated_at = ?,
                    sync_seq = (SELECT current_seq FROM sync_counter WHERE id = 1)
                WHERE id = ?`,
             )
-            .bind(existing.parent_id, now, childId),
+            .bind(nextChildName, safeTargetParentId, now, child.id),
         );
       }
 
@@ -1438,7 +1498,7 @@ async function callMcpTool(
       return toolOk({
         deleted: true,
         folder_id: folderId,
-        reparented_subfolders: childFolderIds.length,
+        reparented_subfolders: childFolders.length,
         moved_notes_to_root: affectedNoteIds.length,
       });
     }
@@ -1830,6 +1890,13 @@ async function handleJsonRpcMessage(
       }
 
       case 'resources/list': {
+        if (Array.isArray(mcpScopes) && !mcpScopes.includes('notes:read')) {
+          return {
+            jsonrpc: '2.0',
+            id,
+            error: { code: -32003, message: 'Insufficient scope: notes:read required' },
+          };
+        }
         const resources = await listMcpResources(env);
         return { jsonrpc: '2.0', id, result: { resources } };
       }
@@ -1851,6 +1918,13 @@ async function handleJsonRpcMessage(
         };
 
       case 'resources/read': {
+        if (Array.isArray(mcpScopes) && !mcpScopes.includes('notes:read')) {
+          return {
+            jsonrpc: '2.0',
+            id,
+            error: { code: -32003, message: 'Insufficient scope: notes:read required' },
+          };
+        }
         const uri = typeof params.uri === 'string' ? params.uri : '';
         if (!uri) {
           return {
@@ -1906,6 +1980,7 @@ function setMcpCorsHeaders(c: Context) {
     'Access-Control-Allow-Headers',
     'Content-Type, Accept, Authorization, X-API-Key, Mcp-Session-Id, Mcp-Protocol-Version',
   );
+  c.header('Access-Control-Expose-Headers', 'WWW-Authenticate, Mcp-Session-Id');
   c.header('Cache-Control', 'no-store');
 }
 

@@ -361,6 +361,23 @@ export function validateCsrfForCookieRequest(
   };
 }
 
+/**
+ * Behind Cloudflare Access, browser requests carry `CF_Authorization` and browser
+ * `Origin`/`Sec-Fetch-Site` headers while Cloudflare ALSO injects `Cf-Access-Jwt-Assertion`.
+ * Therefore CSRF enforcement must NOT be skipped merely because `source === 'header'`.
+ */
+export function requiresBrowserCsrfCheck(
+  request: Request,
+  source: 'header' | 'cookie',
+): boolean {
+  if (source === 'cookie') return true;
+  const cookie = request.headers.get('Cookie') || '';
+  if (/(?:^|;\s*)CF_Authorization=/.test(cookie)) return true;
+  if (request.headers.get('Origin') !== null) return true;
+  if (request.headers.get('Sec-Fetch-Site') !== null) return true;
+  return false;
+}
+
 export async function cfAccessAuthMiddleware(
   c: Context<{ Bindings: Env; Variables: AuthVariables }>,
   next: Next,
@@ -410,8 +427,8 @@ export async function cfAccessAuthMiddleware(
     return c.json({ error: 'unauthorized', message: result.reason }, status);
   }
 
-  // Enforce CSRF protection on mutating requests authenticated via CF_Authorization cookie
-  if (extracted.source === 'cookie') {
+  // Enforce CSRF protection on mutating browser/cookie requests (including when CF Access injects Cf-Access-Jwt-Assertion)
+  if (requiresBrowserCsrfCheck(c.req.raw, extracted.source)) {
     const csrf = validateCsrfForCookieRequest(c.req.raw, c.req.path);
     if (!csrf.valid) {
       return c.json({ error: 'csrf_rejected', message: csrf.reason }, 403);

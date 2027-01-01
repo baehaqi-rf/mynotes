@@ -416,7 +416,10 @@ function buildNormalizedTableGrid(table: HTMLTableElement): NormalizedTableGrid 
         c++;
       }
 
-      const rawColspan = Math.max(1, Number.parseInt(domCell.getAttribute('colspan') || '1', 10) || 1);
+      const rawColspan = Math.min(
+        200,
+        Math.max(1, Number.parseInt(domCell.getAttribute('colspan') || '1', 10) || 1),
+      );
       const rawRowspan = Math.max(1, Number.parseInt(domCell.getAttribute('rowspan') || '1', 10) || 1);
       // Clamp rowspan so malformed HTML never overflows past the bottom of the table
       const clampedRowspan = Math.min(rawRowspan, rawRowCount - r);

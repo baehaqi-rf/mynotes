@@ -823,10 +823,12 @@ export async function handleOAuthAuthorizePost(
   const now = Date.now();
   let ownerAuthorized = false;
 
-  // Allow approval using an already-authenticated Cloudflare Access owner session (CSRF-guarded)
+  // Allow approval using an already-authenticated Cloudflare Access owner session.
+  // Unconditionally enforce same-origin because Cloudflare Access injects Cf-Access-Jwt-Assertion
+  // alongside CF_Authorization cookie on browser form submissions.
   const accessAuth = await checkAccessOwnerAuth(c);
   if (accessAuth.valid) {
-    if (accessAuth.source === 'cookie' && !isSameOriginBrowserRequest(c.req.raw)) {
+    if (!isSameOriginBrowserRequest(c.req.raw)) {
       return c.text('Cross-origin consent approval rejected', 403);
     }
     ownerAuthorized = true;

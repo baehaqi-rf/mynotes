@@ -24,15 +24,15 @@ export function shouldCreateRevision(
     return true;
   }
 
-  if (nowMs - lastRevision.created_at > FIFTEEN_MINUTES_MS) {
-    return true;
-  }
-
   const prevText = `${lastRevision.title}\n${lastRevision.content_md}`;
   const nextText = `${nextTitle}\n${nextContentMd}`;
 
   if (prevText === nextText) {
     return false;
+  }
+
+  if (nowMs - lastRevision.created_at > FIFTEEN_MINUTES_MS) {
+    return true;
   }
 
   const maxLen = Math.max(prevText.length, nextText.length, 1);

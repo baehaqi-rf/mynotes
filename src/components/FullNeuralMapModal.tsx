@@ -1,8 +1,14 @@
-import { useEffect, useId, useMemo, useRef, useState } from 'react';
-import { Brain, Eye, EyeOff, Network, Search, Sparkles, X } from 'lucide-react';
-import type { KnowledgeGraphResponse, ParaCategory } from '@shared/types';
-import { PARA_COLORS } from '@shared/wikilinks';
+import { useCallback, useEffect, useId, useRef, useState } from 'react';
+import { GitFork, X } from 'lucide-react';
+import type { KnowledgeGraphResponse } from '@shared/types';
 import { NeuronGraph } from '@/components/NeuronGraph';
+import { GraphSettingsPanel } from '@/components/GraphSettingsPanel';
+import {
+  DEFAULT_GLOBAL_GRAPH_SETTINGS,
+  loadObsidianGraphSettings,
+  saveObsidianGraphSettings,
+  type ObsidianGraphSettings,
+} from '@/utils/graphSettings';
 
 interface FullNeuralMapModalProps {
   open: boolean;
@@ -12,16 +18,6 @@ interface FullNeuralMapModalProps {
   onSelectNote: (noteId: string) => void;
   onCreateGhostNote: (title: string) => void;
 }
-
-const PARA_FILTER_OPTIONS: Array<{ value: ParaCategory | 'all'; label: string }> = [
-  { value: 'all', label: 'Semua' },
-  { value: 'projects', label: 'Projects' },
-  { value: 'areas', label: 'Areas' },
-  { value: 'resources', label: 'Resources' },
-  { value: 'archives', label: 'Archives' },
-  { value: 'daily', label: 'Daily' },
-  { value: 'other', label: 'Lainnya' },
-];
 
 export function FullNeuralMapModal({
   open,
@@ -35,14 +31,22 @@ export function FullNeuralMapModal({
   const headingId = useId();
   const openRef = useRef(open);
   const onCloseRef = useRef(onClose);
-  const [search, setSearch] = useState('');
-  const [paraFilter, setParaFilter] = useState<ParaCategory | 'all'>('all');
-  const [showImplicitClusters, setShowImplicitClusters] = useState(true);
-  const [showOrphans, setShowOrphans] = useState(true);
+
+  const [settings, setSettings] = useState<ObsidianGraphSettings>(() =>
+    loadObsidianGraphSettings('full'),
+  );
+  const [settingsOpen, setSettingsOpen] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 1024 : false,
+  );
+  const [isAnimating, setIsAnimating] = useState(false);
 
   useEffect(() => {
     openRef.current = open;
     onCloseRef.current = onClose;
+    if (!open) {
+      setIsAnimating(false);
+      setSettings((prev) => (prev.searchQuery ? { ...prev, searchQuery: '' } : prev));
+    }
   }, [open, onClose]);
 
   useEffect(() => {
@@ -55,7 +59,7 @@ export function FullNeuralMapModal({
     }
   }, [open]);
 
-  // Keep <dialog> mounted so dialog.close() restores native focus & support light-dismiss
+  // Keep <dialog> mounted so dialog.close() restores native focus & supports light-dismiss
   useEffect(() => {
     const dialog = dialogRef.current;
     if (!dialog) return;
@@ -100,158 +104,91 @@ export function FullNeuralMapModal({
     };
   }, []);
 
-  const filteredGraph = useMemo(() => {
-    if (paraFilter === 'all') {
-      return { nodes: graph.nodes, edges: graph.edges };
-    }
-    const categoryIds = new Set(
-      graph.nodes
-        .filter((n) => !n.is_ghost && n.para_category === paraFilter)
-        .map((n) => n.id),
-    );
-    const ghostIds = new Set(
-      graph.nodes.filter((n) => n.is_ghost).map((n) => n.id),
-    );
-    const matchingIds = new Set(categoryIds);
-    // Keep only ghost nodes connected to at least one matching PARA node
-    for (const e of graph.edges) {
-      if (categoryIds.has(e.source) && ghostIds.has(e.target)) {
-        matchingIds.add(e.target);
-      } else if (categoryIds.has(e.target) && ghostIds.has(e.source)) {
-        matchingIds.add(e.source);
-      }
-    }
-    const nodes = graph.nodes.filter((n) => matchingIds.has(n.id));
-    const edges = graph.edges.filter((e) => matchingIds.has(e.source) && matchingIds.has(e.target));
-    return { nodes, edges };
-  }, [graph.edges, graph.nodes, paraFilter]);
+  const updateSettings = useCallback((patch: Partial<ObsidianGraphSettings>) => {
+    setSettings((prev) => {
+      const next = { ...prev, ...patch };
+      saveObsidianGraphSettings('full', next);
+      return next;
+    });
+  }, []);
+
+  const resetSettings = useCallback(() => {
+    const next = { ...DEFAULT_GLOBAL_GRAPH_SETTINGS };
+    setSettings(next);
+    saveObsidianGraphSettings('full', next);
+    setIsAnimating(false);
+  }, []);
+
+  const handleSelectTag = useCallback(
+    (tagLabel: string) => {
+      const normalized = tagLabel.startsWith('#') ? tagLabel : `#${tagLabel}`;
+      updateSettings({
+        searchQuery: settings.searchQuery.trim() === normalized ? '' : normalized,
+      });
+    },
+    [settings.searchQuery, updateSettings],
+  );
 
   return (
     <dialog
       ref={dialogRef}
       aria-labelledby={headingId}
       {...({ closedby: 'any' } as Record<string, string>)}
-      className="m-auto h-[90vh] w-[94vw] max-w-6xl overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface-elevated)] p-0 text-[var(--text-primary)] shadow-2xl"
+      className="m-auto h-[93vh] w-[96vw] max-w-[1440px] overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-base)] p-0 text-[var(--text-primary)] shadow-2xl"
     >
       {open ? (
         <div className="flex h-full flex-col">
-          {/* Top Neural Control Bar */}
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--surface-sidebar)] px-4 py-3">
-            <div className="flex items-center gap-2.5">
-              <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-[var(--accent)]/15 text-[var(--accent)] ring-1 ring-[var(--accent)]/30">
-                <Brain className="h-4 w-4" />
-              </div>
-              <div>
-                <h2 id={headingId} className="text-sm font-semibold text-[var(--text-primary)]">
-                  Neural Knowledge Map
-                </h2>
-                <p className="text-[11px] text-[var(--text-muted)]">
-                  {graph.stats.total_notes} catatan • {graph.stats.total_links} sinapsis wikilink
-                  {graph.stats.ghost_links > 0 ? ` • ${graph.stats.ghost_links} ghost` : ''}
-                  {graph.stats.orphan_count > 0 ? ` • ${graph.stats.orphan_count} orphan` : ''}
-                </p>
-              </div>
+          {/* Minimal Single-Row Obsidian Graph Header */}
+          <div className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--surface-sidebar)] px-3">
+            <div className="flex min-w-0 items-center gap-2">
+              <GitFork className="h-3.5 w-3.5 shrink-0 text-[#8b5cf6]" />
+              <h2
+                id={headingId}
+                className="truncate text-xs font-semibold tracking-tight text-[var(--text-primary)]"
+              >
+                Graph view
+              </h2>
+              <span className="hidden text-[11px] text-[var(--text-muted)] sm:inline">
+                · {graph.stats.total_notes} notes · {graph.stats.total_links} links
+                {graph.stats.orphan_count > 0 ? ` · ${graph.stats.orphan_count} orphans` : ''}
+              </span>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2">
-              <div className="relative">
-                <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]" />
-                <input
-                  type="text"
-                  value={search}
-                  onChange={(e) => setSearch(e.target.value)}
-                  aria-label="Cari neuron, folder, atau tag"
-                  placeholder="Cari neuron / folder / #tag…"
-                  className="w-48 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-base)] py-1.5 pl-8 pr-2.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none focus:border-[var(--accent)] sm:w-56"
-                />
-              </div>
-
-              <button
-                type="button"
-                aria-pressed={showImplicitClusters}
-                onClick={() => setShowImplicitClusters((v) => !v)}
-                title="Tampilkan koneksi cluster folder PARA & tag bersama"
-                className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition ${
-                  showImplicitClusters
-                    ? 'border-[var(--accent)]/40 bg-[var(--accent)]/15 text-[var(--accent)]'
-                    : 'border-[var(--border-subtle)] bg-[var(--surface-base)] text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]'
-                }`}
-              >
-                <Network className="h-3.5 w-3.5" />
-                Cluster Folder/Tag
-              </button>
-
-              <button
-                type="button"
-                aria-pressed={showOrphans}
-                onClick={() => setShowOrphans((v) => !v)}
-                title="Tampilkan atau sembunyikan catatan yang belum memiliki wikilink"
-                className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition ${
-                  showOrphans
-                    ? 'border-[var(--border-strong)] bg-[var(--surface-active)] text-[var(--text-primary)]'
-                    : 'border-[var(--border-subtle)] bg-[var(--surface-base)] text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]'
-                }`}
-              >
-                {showOrphans ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
-                Orphans
-              </button>
-
-              <button
-                type="button"
-                onClick={onClose}
-                aria-label="Tutup Neural Map"
-                className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Close graph view"
+              title="Close (Esc)"
+              className="rounded-md p-1 text-[var(--text-muted)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]"
+            >
+              <X className="h-4 w-4" />
+            </button>
           </div>
 
-          {/* PARA Filter Pills + Legend */}
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--surface-elevated)] px-4 py-2 text-[11px]">
-            <div className="flex flex-wrap items-center gap-1.5">
-              {PARA_FILTER_OPTIONS.map((opt) => {
-                const active = paraFilter === opt.value;
-                const color = opt.value === 'all' ? null : PARA_COLORS[opt.value];
-                return (
-                  <button
-                    key={opt.value}
-                    type="button"
-                    aria-pressed={active}
-                    onClick={() => setParaFilter(opt.value)}
-                    className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 font-medium transition ${
-                      active
-                        ? 'bg-[var(--accent)]/15 text-[var(--text-primary)] ring-1 ring-[var(--accent)]/50'
-                        : 'bg-[var(--surface-hover)] text-[var(--text-secondary)] hover:bg-[var(--surface-active)] hover:text-[var(--text-primary)]'
-                    }`}
-                  >
-                    {color && (
-                      <span
-                        className="h-2 w-2 rounded-full"
-                        style={{ backgroundColor: color.fill, boxShadow: `0 0 6px ${color.glow}` }}
-                      />
-                    )}
-                    {opt.label}
-                  </button>
-                );
-              })}
-            </div>
-            <span className="hidden items-center gap-1.5 text-[10px] text-[var(--text-muted)] md:inline-flex">
-              <Sparkles className="h-3 w-3 text-[var(--accent)]" />
-              Klik neuron untuk buka • Drag untuk geser • Scroll/Pinch untuk zoom
-            </span>
-          </div>
-
-          {/* Interactive Neural Canvas */}
+          {/* Full-Bleed Obsidian Graph Canvas with Floating Settings Drawer */}
           <div className="relative min-h-0 flex-1">
             <NeuronGraph
-              nodes={filteredGraph.nodes}
-              edges={filteredGraph.edges}
+              nodes={graph.nodes}
+              edges={graph.edges}
               activeNoteId={activeNoteId}
               mode="full"
-              showImplicitClusters={showImplicitClusters}
-              showOrphans={showOrphans}
-              searchQuery={search}
+              settings={settings}
+              isAnimating={isAnimating}
+              onAnimationEnd={() => setIsAnimating(false)}
+              settingsOpen={settingsOpen}
+              onToggleSettings={() => setSettingsOpen((v) => !v)}
+              settingsPanel={
+                <GraphSettingsPanel
+                  mode="full"
+                  settings={settings}
+                  onChange={updateSettings}
+                  onReset={resetSettings}
+                  onClose={() => setSettingsOpen(false)}
+                  isAnimating={isAnimating}
+                  onToggleAnimate={() => setIsAnimating((v) => !v)}
+                />
+              }
+              onSelectTag={handleSelectTag}
               onSelectNote={(noteId) => {
                 onSelectNote(noteId);
                 onClose();

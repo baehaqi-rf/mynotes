@@ -253,6 +253,7 @@ export function NoteEditor({
   const titleFocusNoteIdRef = useRef<string | null>(null);
   const lastLoadedNoteIdRef = useRef<string | null>(null);
   const lastLoadedContentFlagRef = useRef<boolean>(false);
+  const lastAppliedRawJsonRef = useRef<string>(note.content_json);
   const lastEmittedJsonRef = useRef<string>(note.content_json);
   const lastEmittedMdRef = useRef<string>(note.content_md);
   const lastEmittedTitleRef = useRef<string>(note.title);
@@ -539,6 +540,7 @@ export function NoteEditor({
       lastLoadedNoteIdRef.current = note.id;
       lastLoadedContentFlagRef.current = note.is_content_loaded;
       lastEmittedTitleRef.current = note.title;
+      lastAppliedRawJsonRef.current = note.content_json;
       lastEmittedJsonRef.current = note.content_json;
       lastEmittedMdRef.current = note.content_md;
 
@@ -576,7 +578,9 @@ export function NoteEditor({
     // Same note: never clobber active unsaved raw Markdown edits on external sync
     if (rawDirtyRef.current || !editor || !note.is_content_loaded) return;
 
-    const jsonChangedExternally = note.content_json !== lastEmittedJsonRef.current;
+    const jsonChangedExternally =
+      note.content_json !== lastAppliedRawJsonRef.current &&
+      note.content_json !== lastEmittedJsonRef.current;
     const mdChangedWithEmptyJson =
       (!note.content_json || note.content_json === '{}') &&
       note.content_md !== lastEmittedMdRef.current;
@@ -585,6 +589,7 @@ export function NoteEditor({
     if (jsonChangedExternally || mdChangedWithEmptyJson) {
       const currentEditorJson = JSON.stringify(editor.getJSON());
       if (mdChangedWithEmptyJson || note.content_json !== currentEditorJson) {
+        lastAppliedRawJsonRef.current = note.content_json;
         lastEmittedJsonRef.current = note.content_json;
         lastEmittedMdRef.current = note.content_md;
         rawMarkdownRef.current = note.content_md;

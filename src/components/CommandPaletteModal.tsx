@@ -1,12 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Archive,
-  Brain,
   CalendarDays,
   FileCode2,
   FilePlus2,
   FileText,
   FolderKanban,
+  GitFork,
   PanelLeft,
   Search,
   ShieldAlert,
@@ -156,9 +156,9 @@ export function CommandPaletteModal({
       },
       {
         id: 'neural-map',
-        label: 'Open Neural Knowledge Map',
+        label: 'Open Graph View',
         shortcut: 'Ctrl+Shift+G',
-        icon: Brain,
+        icon: GitFork,
         run: () => {
           onClose();
           onOpenNeuralMap();

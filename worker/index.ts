@@ -37,6 +37,7 @@ import {
   findOrCreateDailyNote,
   getFolderPathById,
   getNoteLinksReport,
+  isUniqueConstraintError,
   propagateNoteRenameLinks,
   reindexAllNoteLinks,
   scaffoldParaFolders,
@@ -375,14 +376,25 @@ export function createApp() {
       return c.json(mapFolderRow(existing), 200);
     }
 
-    const [, , insertedRes] = await c.env.DB.batch([
-      c.env.DB.prepare('UPDATE sync_counter SET current_seq = current_seq + 1 WHERE id = 1'),
-      c.env.DB.prepare(
-        `INSERT INTO folders (id, name, parent_id, sort_order, sync_seq, created_at, updated_at, deleted_at)
-         VALUES (?, ?, ?, ?, (SELECT current_seq FROM sync_counter WHERE id = 1), ?, ?, NULL)`,
-      ).bind(id, name, parentId, sortOrder, now, now),
-      c.env.DB.prepare('SELECT * FROM folders WHERE id = ?').bind(id),
-    ]);
+    let insertedRes: D1Result<Record<string, unknown>>;
+    try {
+      [, , insertedRes] = await c.env.DB.batch([
+        c.env.DB.prepare('UPDATE sync_counter SET current_seq = current_seq + 1 WHERE id = 1'),
+        c.env.DB.prepare(
+          `INSERT INTO folders (id, name, parent_id, sort_order, sync_seq, created_at, updated_at, deleted_at)
+           VALUES (?, ?, ?, ?, (SELECT current_seq FROM sync_counter WHERE id = 1), ?, ?, NULL)`,
+        ).bind(id, name, parentId, sortOrder, now, now),
+        c.env.DB.prepare('SELECT * FROM folders WHERE id = ?').bind(id),
+      ]);
+    } catch (err) {
+      if (isUniqueConstraintError(err)) {
+        return c.json(
+          { error: 'folder_name_conflict', message: `Folder "${name}" already exists in this location` },
+          409,
+        );
+      }
+      throw err;
+    }
 
     const created = insertedRes.results?.[0] as unknown as RawFolderRow;
     return c.json(mapFolderRow(created), 201);
@@ -443,17 +455,28 @@ export function createApp() {
     const deletedAt = body.restore ? null : existing.deleted_at;
     const now = Date.now();
 
-    const [, , updatedRes] = await c.env.DB.batch([
-      c.env.DB.prepare('UPDATE sync_counter SET current_seq = current_seq + 1 WHERE id = 1'),
-      c.env.DB.prepare(
-        `UPDATE folders
-         SET name = ?, parent_id = ?, sort_order = ?, deleted_at = ?,
-             sync_seq = (SELECT current_seq FROM sync_counter WHERE id = 1),
-             updated_at = ?
-         WHERE id = ?`,
-      ).bind(name, safeParentId, sortOrder, deletedAt, now, id),
-      c.env.DB.prepare('SELECT * FROM folders WHERE id = ?').bind(id),
-    ]);
+    let updatedRes: D1Result<Record<string, unknown>>;
+    try {
+      [, , updatedRes] = await c.env.DB.batch([
+        c.env.DB.prepare('UPDATE sync_counter SET current_seq = current_seq + 1 WHERE id = 1'),
+        c.env.DB.prepare(
+          `UPDATE folders
+           SET name = ?, parent_id = ?, sort_order = ?, deleted_at = ?,
+               sync_seq = (SELECT current_seq FROM sync_counter WHERE id = 1),
+               updated_at = ?
+           WHERE id = ?`,
+        ).bind(name, safeParentId, sortOrder, deletedAt, now, id),
+        c.env.DB.prepare('SELECT * FROM folders WHERE id = ?').bind(id),
+      ]);
+    } catch (err) {
+      if (isUniqueConstraintError(err)) {
+        return c.json(
+          { error: 'folder_name_conflict', message: `Folder "${name}" already exists in target parent` },
+          409,
+        );
+      }
+      throw err;
+    }
 
     const updated = updatedRes.results?.[0] as unknown as RawFolderRow;
     return c.json(mapFolderRow(updated));
@@ -483,26 +506,46 @@ export function createApp() {
     }
 
     const now = Date.now();
-    const [childFoldersRes, folderNotesRes] = await c.env.DB.batch([
-      c.env.DB.prepare('SELECT id FROM folders WHERE parent_id = ? AND deleted_at IS NULL').bind(id),
+    // Ensure target parent for reparented child folders is still active (not deleted)
+    const safeTargetParentId = await resolveValidFolderId(c.env.DB, existing.parent_id);
+
+    const [childFoldersRes, folderNotesRes, targetSiblingsRes] = await c.env.DB.batch([
+      c.env.DB.prepare('SELECT id, name FROM folders WHERE parent_id = ? AND deleted_at IS NULL').bind(id),
       c.env.DB.prepare('SELECT id FROM notes WHERE folder_id = ?').bind(id),
+      safeTargetParentId === null
+        ? c.env.DB.prepare('SELECT id, name FROM folders WHERE parent_id IS NULL AND deleted_at IS NULL')
+        : c.env.DB.prepare('SELECT id, name FROM folders WHERE parent_id = ? AND deleted_at IS NULL').bind(
+            safeTargetParentId,
+          ),
     ]);
-    const childFolderIds = ((childFoldersRes.results ?? []) as Array<{ id: string }>).map(
-      (r) => r.id,
-    );
+    const childFolders = (childFoldersRes.results ?? []) as Array<{ id: string; name: string }>;
     const affectedNoteIds = ((folderNotesRes.results ?? []) as Array<{ id: string }>).map(
       (r) => r.id,
     );
+    const takenSiblingNames = new Set(
+      ((targetSiblingsRes.results ?? []) as Array<{ id: string; name: string }>)
+        .filter((s) => s.id !== id)
+        .map((s) => s.name.trim().toLowerCase()),
+    );
 
     const reparentStatements: D1PreparedStatement[] = [];
-    for (const childId of childFolderIds) {
+    for (const child of childFolders) {
+      let nextChildName = child.name.trim() || 'Folder';
+      if (takenSiblingNames.has(nextChildName.toLowerCase())) {
+        let suffix = 2;
+        while (takenSiblingNames.has(`${nextChildName} (${suffix})`.toLowerCase())) {
+          suffix++;
+        }
+        nextChildName = `${nextChildName} (${suffix})`.slice(0, 120);
+      }
+      takenSiblingNames.add(nextChildName.toLowerCase());
       reparentStatements.push(
         c.env.DB.prepare('UPDATE sync_counter SET current_seq = current_seq + 1 WHERE id = 1'),
         c.env.DB.prepare(
           `UPDATE folders
-           SET parent_id = ?, updated_at = ?, sync_seq = (SELECT current_seq FROM sync_counter WHERE id = 1)
+           SET name = ?, parent_id = ?, updated_at = ?, sync_seq = (SELECT current_seq FROM sync_counter WHERE id = 1)
            WHERE id = ?`,
-        ).bind(existing.parent_id, now, childId),
+        ).bind(nextChildName, safeTargetParentId, now, child.id),
       );
     }
     for (const noteId of affectedNoteIds) {
@@ -901,12 +944,30 @@ export function createApp() {
       const attRows = await c.env.DB.prepare('SELECT r2_key FROM attachments WHERE note_id = ?')
         .bind(id)
         .all<{ r2_key: string }>();
-      const keys = attRows.results.map((r) => r.r2_key);
-      if (keys.length > 0) {
-        await c.env.R2_BUCKET.delete(keys);
-      }
+      const candidateKeys = (attRows.results ?? []).map((r) => r.r2_key);
+
       await clearNoteLinksForNote(c.env.DB, id);
       await c.env.DB.prepare('DELETE FROM notes WHERE id = ?').bind(id).run();
+
+      // Only delete R2 blobs after D1 succeeds AND after verifying zero other notes/revisions reference them
+      const unreferencedKeys: string[] = [];
+      for (const key of candidateKeys) {
+        const encoded = encodeURIComponent(key);
+        const [noteRef, revRef] = await c.env.DB.batch([
+          c.env.DB.prepare(
+            'SELECT id FROM notes WHERE instr(content_md, ?) > 0 OR instr(content_md, ?) > 0 OR instr(content_json, ?) > 0 OR instr(content_json, ?) > 0 LIMIT 1',
+          ).bind(key, encoded, key, encoded),
+          c.env.DB.prepare(
+            'SELECT id FROM note_revisions WHERE instr(content_md, ?) > 0 OR instr(content_md, ?) > 0 OR instr(content_json, ?) > 0 OR instr(content_json, ?) > 0 LIMIT 1',
+          ).bind(key, encoded, key, encoded),
+        ]);
+        if ((noteRef.results?.length ?? 0) === 0 && (revRef.results?.length ?? 0) === 0) {
+          unreferencedKeys.push(key);
+        }
+      }
+      for (let i = 0; i < unreferencedKeys.length; i += 1000) {
+        await c.env.R2_BUCKET.delete(unreferencedKeys.slice(i, i + 1000));
+      }
       return c.json({ deleted: true, hard: true, id });
     }
 

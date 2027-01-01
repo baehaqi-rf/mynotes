@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { NodeViewWrapper, type NodeViewProps } from '@tiptap/react';
 import {
   createColumnHelper,
@@ -33,6 +33,74 @@ interface IndexedRow {
   cells: string[];
 }
 
+function EditableCellInput({
+  initialValue,
+  wrapCells,
+  onCommit,
+  onCancel,
+  onNavigate,
+}: {
+  initialValue: string;
+  wrapCells: boolean;
+  onCommit: (value: string) => void;
+  onCancel: () => void;
+  onNavigate: (value: string, dir: 'down' | 'next' | 'prev') => void;
+}) {
+  const [draft, setDraft] = useState(initialValue);
+  const doneRef = useRef(false);
+
+  const commitOnce = (val: string) => {
+    if (doneRef.current) return;
+    doneRef.current = true;
+    onCommit(val);
+  };
+
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement | HTMLTextAreaElement>) => {
+    e.stopPropagation();
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      if (doneRef.current) return;
+      doneRef.current = true;
+      onNavigate(draft, 'down');
+    } else if (e.key === 'Tab') {
+      e.preventDefault();
+      if (doneRef.current) return;
+      doneRef.current = true;
+      onNavigate(draft, e.shiftKey ? 'prev' : 'next');
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      doneRef.current = true;
+      onCancel();
+    }
+  };
+
+  if (wrapCells || draft.includes('\n')) {
+    return (
+      <textarea
+        autoFocus
+        rows={Math.min(6, Math.max(2, draft.split('\n').length))}
+        value={draft}
+        onChange={(e) => setDraft(e.target.value)}
+        onBlur={() => commitOnce(draft)}
+        onKeyDown={handleKeyDown}
+        className="w-full resize-y rounded bg-[var(--surface-base)] px-1.5 py-1 font-mono text-xs leading-relaxed text-[var(--text-primary)] outline-2 outline-[var(--accent)]"
+      />
+    );
+  }
+
+  return (
+    <input
+      type="text"
+      autoFocus
+      value={draft}
+      onChange={(e) => setDraft(e.target.value)}
+      onBlur={() => commitOnce(draft)}
+      onKeyDown={handleKeyDown}
+      className="w-full rounded bg-[var(--surface-base)] px-1.5 py-0.5 font-mono text-xs text-[var(--text-primary)] outline-2 outline-[var(--accent)]"
+    />
+  );
+}
+
 export function DataGridView({
   node,
   updateAttributes,
@@ -57,12 +125,19 @@ export function DataGridView({
   const [copiedMd, setCopiedMd] = useState(false);
   const [wrapCells, setWrapCells] = useState(hasMultilineOrLongCell);
   const [editingCell, setEditingCell] = useState<{ rowIdx: number; colIdx: number } | null>(null);
-  const [editValue, setEditValue] = useState('');
   const [editingHeaderCol, setEditingHeaderCol] = useState<number | null>(null);
   const [editHeaderValue, setEditHeaderValue] = useState('');
 
   const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const tableRowsRef = useRef<Array<{ original: IndexedRow }>>([]);
   const onToast = extension.options.onToast as ((msg: string) => void) | undefined;
+
+  useEffect(() => {
+    return () => {
+      if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
+    };
+  }, []);
 
   const data = useMemo<IndexedRow[]>(
     () => rows.map((cells, idx) => ({ __rowIdx: idx, cells })),
@@ -81,10 +156,37 @@ export function DataGridView({
   };
 
   const startCellEdit = (rowIdx: number, colIdx: number) => {
-    const current = rows[rowIdx]?.[colIdx] ?? '';
     setEditingHeaderCol(null);
     setEditingCell({ rowIdx, colIdx });
-    setEditValue(current);
+  };
+
+  const navigateFromCell = (
+    rowIdx: number,
+    colIdx: number,
+    value: string,
+    dir: 'down' | 'next' | 'prev',
+  ) => {
+    commitCellEdit(rowIdx, colIdx, value);
+    const visible = tableRowsRef.current;
+    const visIdx = visible.findIndex((r) => r.original.__rowIdx === rowIdx);
+    if (visIdx === -1) return;
+
+    if (dir === 'down') {
+      const nextRow = visible[visIdx + 1];
+      if (nextRow) startCellEdit(nextRow.original.__rowIdx, colIdx);
+    } else if (dir === 'next') {
+      if (colIdx + 1 < columns.length) {
+        startCellEdit(rowIdx, colIdx + 1);
+      } else if (visIdx + 1 < visible.length) {
+        startCellEdit(visible[visIdx + 1].original.__rowIdx, 0);
+      }
+    } else {
+      if (colIdx - 1 >= 0) {
+        startCellEdit(rowIdx, colIdx - 1);
+      } else if (visIdx - 1 >= 0) {
+        startCellEdit(visible[visIdx - 1].original.__rowIdx, columns.length - 1);
+      }
+    }
   };
 
   const commitHeaderEdit = (colIdx: number, value: string) => {
@@ -144,7 +246,7 @@ export function DataGridView({
         cell: (info) => {
           const rowIdx = info.row.original.__rowIdx;
           return (
-            <div className="group/row flex items-center justify-between gap-1">
+            <div className="group flex items-center justify-between gap-1">
               <span className="font-mono text-[11px] text-[var(--text-muted)]">{rowIdx + 1}</span>
               <button
                 type="button"
@@ -154,7 +256,7 @@ export function DataGridView({
                   e.stopPropagation();
                   handleDeleteRow(rowIdx);
                 }}
-                className="rounded p-0.5 text-[var(--text-muted)] opacity-0 transition-opacity hover:bg-red-500/10 hover:text-red-500 group-hover/row:opacity-100 focus-visible:opacity-100"
+                className="mynotes-reveal-actions rounded p-0.5 text-[var(--text-muted)] hover:bg-red-500/10 hover:text-red-500"
               >
                 <X className="h-3 w-3" />
               </button>
@@ -174,54 +276,13 @@ export function DataGridView({
               editingCell?.rowIdx === rowIdx && editingCell?.colIdx === colIdx;
 
             if (isEditing) {
-              const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement | HTMLTextAreaElement>) => {
-                e.stopPropagation();
-                if (e.key === 'Enter' && !e.shiftKey) {
-                  e.preventDefault();
-                  commitCellEdit(rowIdx, colIdx, editValue);
-                  if (rowIdx + 1 < rows.length) {
-                    startCellEdit(rowIdx + 1, colIdx);
-                  }
-                } else if (e.key === 'Tab') {
-                  e.preventDefault();
-                  commitCellEdit(rowIdx, colIdx, editValue);
-                  const nextCol = e.shiftKey ? colIdx - 1 : colIdx + 1;
-                  if (nextCol >= 0 && nextCol < columns.length) {
-                    startCellEdit(rowIdx, nextCol);
-                  } else if (!e.shiftKey && rowIdx + 1 < rows.length) {
-                    startCellEdit(rowIdx + 1, 0);
-                  } else if (e.shiftKey && rowIdx - 1 >= 0) {
-                    startCellEdit(rowIdx - 1, columns.length - 1);
-                  }
-                } else if (e.key === 'Escape') {
-                  e.preventDefault();
-                  setEditingCell(null);
-                }
-              };
-
-              if (wrapCells || editValue.includes('\n')) {
-                return (
-                  <textarea
-                    autoFocus
-                    rows={Math.min(6, Math.max(2, editValue.split('\n').length))}
-                    value={editValue}
-                    onChange={(e) => setEditValue(e.target.value)}
-                    onBlur={() => commitCellEdit(rowIdx, colIdx, editValue)}
-                    onKeyDown={handleKeyDown}
-                    className="w-full resize-y rounded bg-[var(--surface-base)] px-1.5 py-1 font-mono text-xs leading-relaxed text-[var(--text-primary)] outline-2 outline-[var(--accent)]"
-                  />
-                );
-              }
-
               return (
-                <input
-                  type="text"
-                  autoFocus
-                  value={editValue}
-                  onChange={(e) => setEditValue(e.target.value)}
-                  onBlur={() => commitCellEdit(rowIdx, colIdx, editValue)}
-                  onKeyDown={handleKeyDown}
-                  className="w-full rounded bg-[var(--surface-base)] px-1.5 py-0.5 font-mono text-xs text-[var(--text-primary)] outline-2 outline-[var(--accent)]"
+                <EditableCellInput
+                  initialValue={value}
+                  wrapCells={wrapCells}
+                  onCommit={(val) => commitCellEdit(rowIdx, colIdx, val)}
+                  onCancel={() => setEditingCell(null)}
+                  onNavigate={(val, dir) => navigateFromCell(rowIdx, colIdx, val, dir)}
                 />
               );
             }
@@ -252,7 +313,7 @@ export function DataGridView({
       ),
     ],
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [columns, editValue, editingCell, rows, wrapCells],
+    [columns, editingCell, rows, wrapCells],
   );
 
   const table = useReactTable({
@@ -274,6 +335,7 @@ export function DataGridView({
   });
 
   const tableRows = table.getRowModel().rows;
+  tableRowsRef.current = tableRows;
 
   const rowVirtualizer = useVirtualizer({
     count: tableRows.length,
@@ -281,6 +343,10 @@ export function DataGridView({
     estimateSize: () => (wrapCells ? 52 : 36),
     overscan: 12,
   });
+
+  useEffect(() => {
+    rowVirtualizer.measure();
+  }, [wrapCells, rowVirtualizer]);
 
   const virtualItems = rowVirtualizer.getVirtualItems();
   const totalHeight = rowVirtualizer.getTotalSize();
@@ -291,7 +357,8 @@ export function DataGridView({
       await navigator.clipboard.writeText(md);
       setCopiedMd(true);
       onToast?.('Copied table as Markdown');
-      setTimeout(() => setCopiedMd(false), 1800);
+      if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
+      copiedTimerRef.current = setTimeout(() => setCopiedMd(false), 1800);
     } catch {
       onToast?.('Failed to copy Markdown table');
     }
@@ -305,7 +372,7 @@ export function DataGridView({
     a.href = url;
     a.download = `${(title || 'table').replace(/[^a-zA-Z0-9._-]/g, '_')}.csv`;
     a.click();
-    URL.revokeObjectURL(url);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
     onToast?.('Downloaded CSV file');
   };
 
@@ -315,7 +382,6 @@ export function DataGridView({
     updateAttributes({ rows: [...rows, emptyRow] });
     queueMicrotask(() => {
       setEditingCell({ rowIdx: nextIdx, colIdx: 0 });
-      setEditValue('');
     });
   };
 

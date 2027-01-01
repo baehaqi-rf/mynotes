@@ -23,6 +23,10 @@ import {
   closeSyncBroadcast,
   subscribeSyncBroadcast,
 } from '@/sync/broadcast';
+import {
+  revokeAllPendingBlobPreviews,
+  revokePendingBlobPreview,
+} from '@/sync/imageUpload';
 
 export type SyncStatus = 'idle' | 'syncing' | 'offline' | 'session_expired' | 'conflict' | 'error';
 
@@ -40,6 +44,7 @@ export interface SyncStateSnapshot {
   blockedAttachmentNoteTitles: string[];
   blockedAttachmentError: string | null;
   lastSyncedAt: number | null;
+  lastDataChangedAt: number | null;
   userEmail: string;
   conflict: ActiveConflict | null;
   errorMessage: string | null;
@@ -117,6 +122,7 @@ class SyncEngine {
     blockedAttachmentNoteTitles: [],
     blockedAttachmentError: null,
     lastSyncedAt: null,
+    lastDataChangedAt: null,
     userEmail: '',
     conflict: null,
     errorMessage: null,
@@ -818,9 +824,14 @@ class SyncEngine {
     for (const item of blobs) {
       const placeholder = `pending-blob://${item.id}`;
       const noteExists = await db.notes.get(item.note_id);
-      if (!noteExists || noteExists.deleted_at !== null) {
+      if (!noteExists) {
         await db.pending_blobs.delete(item.id);
         this.blockedBlobIds.delete(item.id);
+        revokePendingBlobPreview(item.id);
+        continue;
+      }
+      if (noteExists.deleted_at !== null) {
+        // Keep pending blob while note is soft-deleted in Trash so restoring the note preserves the image
         continue;
       }
 
@@ -832,6 +843,7 @@ class SyncEngine {
         // Blob placeholder was already removed from the note — prune stale local blob
         await db.pending_blobs.delete(item.id);
         this.blockedBlobIds.delete(item.id);
+        revokePendingBlobPreview(item.id);
         continue;
       }
 
@@ -908,6 +920,7 @@ class SyncEngine {
           await db.pending_blobs.delete(item.id);
         });
         this.blockedBlobIds.delete(item.id);
+        revokePendingBlobPreview(item.id);
       } catch (err) {
         if (err instanceof SessionExpiredError) {
           this.handleSyncError(err);
@@ -944,6 +957,7 @@ class SyncEngine {
     if (blobs.length === 0) {
       this.blockedBlobIds.clear();
       this.lastBlockedBlobError = null;
+      revokeAllPendingBlobPreviews();
       await this.refreshPendingCount();
       return 0;
     }
@@ -961,6 +975,7 @@ class SyncEngine {
     const updatedNoteIds: string[] = [];
     await db.transaction('rw', [db.notes, db.outbox, db.pending_blobs], async () => {
       await db.pending_blobs.clear();
+      revokeAllPendingBlobPreviews();
 
       for (const [noteId, blobIds] of byNote.entries()) {
         const note = await db.notes.get(noteId);
@@ -1164,7 +1179,13 @@ class SyncEngine {
       } else if (firstError) {
         this.setState({ status: 'error', errorMessage: firstError });
       } else {
-        this.setState({ status: 'idle', lastSyncedAt: Date.now(), errorMessage: null });
+        const now = Date.now();
+        this.setState({
+          status: 'idle',
+          lastSyncedAt: now,
+          lastDataChangedAt: now,
+          errorMessage: null,
+        });
         const seq = await getLastSyncSeq();
         broadcastSyncEvent({ type: 'sync_completed', latestSeq: seq });
       }
@@ -1384,9 +1405,13 @@ class SyncEngine {
     try {
       let cursor = await getLastSyncSeq();
       let hasMore = true;
+      let receivedChanges = false;
 
       while (hasMore) {
         const delta = await apiClient.syncDelta(cursor, 100);
+        if (delta.notes.length > 0 || delta.folders.length > 0) {
+          receivedChanges = true;
+        }
 
         await db.transaction('rw', [db.folders, db.notes, db.outbox, db.sync_meta], async () => {
           // Read fresh outbox snapshot INSIDE the transaction so edits made during the fetch aren't clobbered
@@ -1423,8 +1448,15 @@ class SyncEngine {
       }
 
       this.lastPullAt = Date.now();
-      this.setState({ status: 'idle', lastSyncedAt: this.lastPullAt, errorMessage: null });
-      broadcastSyncEvent({ type: 'sync_completed', latestSeq: cursor });
+      this.setState({
+        status: 'idle',
+        lastSyncedAt: this.lastPullAt,
+        ...(receivedChanges ? { lastDataChangedAt: this.lastPullAt } : {}),
+        errorMessage: null,
+      });
+      if (receivedChanges) {
+        broadcastSyncEvent({ type: 'sync_completed', latestSeq: cursor });
+      }
     } catch (err) {
       this.handleSyncError(err);
     } finally {

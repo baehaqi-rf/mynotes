@@ -17,42 +17,50 @@ export function isNativeScrollbarHit(
   event: Pick<MouseEvent, 'clientX' | 'clientY'>,
   rootBoundary?: HTMLElement | null,
 ): boolean {
-  if (!(target instanceof HTMLElement)) {
+  if (!(target instanceof HTMLElement) || target === rootBoundary) {
     return false;
   }
 
-  let el: HTMLElement | null = target;
-  while (el && el !== rootBoundary) {
-    const hasHorizontalScrollbar = el.scrollWidth > el.clientWidth + 1;
-    const hasVerticalScrollbar = el.scrollHeight > el.clientHeight + 1;
+  const el = target;
+  const style = typeof window !== 'undefined' ? window.getComputedStyle(el) : null;
+  const allowX =
+    !style || style.overflowX === '' || style.overflowX === 'auto' || style.overflowX === 'scroll';
+  const allowY =
+    !style || style.overflowY === '' || style.overflowY === 'auto' || style.overflowY === 'scroll';
 
-    if (hasHorizontalScrollbar || hasVerticalScrollbar) {
-      const rect = el.getBoundingClientRect();
-      const insideOuterX = event.clientX >= rect.left - 1 && event.clientX <= rect.right + 1;
-      const insideOuterY = event.clientY >= rect.top - 1 && event.clientY <= rect.bottom + 1;
+  const hasHorizontalScrollbar = allowX && el.scrollWidth > el.clientWidth + 1;
+  const hasVerticalScrollbar = allowY && el.scrollHeight > el.clientHeight + 1;
+  if (!hasHorizontalScrollbar && !hasVerticalScrollbar) {
+    return false;
+  }
 
-      if (insideOuterX && insideOuterY) {
-        if (hasHorizontalScrollbar) {
-          const innerBottom = rect.top + el.clientTop + el.clientHeight;
-          // 1px tolerance absorbs sub-pixel rounding on 110%/125%/150% display scaling
-          if (event.clientY >= innerBottom - 1 && event.clientY <= rect.bottom + 1) {
-            return true;
-          }
-        }
-        if (hasVerticalScrollbar) {
-          const innerRight = rect.left + el.clientLeft + el.clientWidth;
-          if (event.clientX >= innerRight - 1 && event.clientX <= rect.right + 1) {
-            return true;
-          }
-        }
-      }
+  const rect = el.getBoundingClientRect();
+  const insideOuterX = event.clientX >= rect.left - 1 && event.clientX <= rect.right + 1;
+  const insideOuterY = event.clientY >= rect.top - 1 && event.clientY <= rect.bottom + 1;
+  if (!insideOuterX || !insideOuterY) {
+    return false;
+  }
+
+  if (hasHorizontalScrollbar) {
+    const innerBottom = rect.top + el.clientTop + el.clientHeight;
+    const classicBarHeight = rect.bottom - innerBottom;
+    // Classic scrollbars occupy space below innerBottom; overlay scrollbars (macOS/mobile)
+    // float inside the bottom ~12px band of the scrollable container.
+    const isOverlayBar = classicBarHeight < 4;
+    const hitTop = isOverlayBar ? rect.bottom - 12 : innerBottom - 1;
+    if (event.clientY >= hitTop && event.clientY <= rect.bottom + 1) {
+      return true;
     }
+  }
 
-    // Only check the clicked element itself if it's a scrollable container; stop if we hit a cell/text node
-    if (el === target) {
-      break;
+  if (hasVerticalScrollbar) {
+    const innerRight = rect.left + el.clientLeft + el.clientWidth;
+    const classicBarWidth = rect.right - innerRight;
+    const isOverlayBar = classicBarWidth < 4;
+    const hitLeft = isOverlayBar ? rect.right - 12 : innerRight - 1;
+    if (event.clientX >= hitLeft && event.clientX <= rect.right + 1) {
+      return true;
     }
-    el = el.parentElement;
   }
 
   return false;

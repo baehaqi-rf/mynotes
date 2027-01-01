@@ -2,6 +2,7 @@ import type { Context, Next } from 'hono';
 import {
   extractAccessJwtFromRequest,
   isLocalDevBypassAllowed,
+  requiresBrowserCsrfCheck,
   validateCsrfForCookieRequest,
   verifyCloudflareAccessJwt,
 } from '../middleware/auth';
@@ -170,7 +171,7 @@ export async function mcpAuthMiddleware(
       expectedEmail: env.OWNER_EMAIL,
     });
     if (result.valid) {
-      if (extracted.source === 'cookie') {
+      if (requiresBrowserCsrfCheck(c.req.raw, extracted.source)) {
         const csrf = validateCsrfForCookieRequest(c.req.raw, c.req.path);
         if (!csrf.valid) {
           setMcpAuthCorsHeaders(c);

@@ -82,6 +82,21 @@ export async function resolvePendingBlobPreview(blobId: string): Promise<string 
   return objectUrl;
 }
 
+export function revokePendingBlobPreview(blobId: string): void {
+  const existing = pendingBlobPreviewUrls.get(blobId);
+  if (existing) {
+    URL.revokeObjectURL(existing);
+    pendingBlobPreviewUrls.delete(blobId);
+  }
+}
+
+export function revokeAllPendingBlobPreviews(): void {
+  for (const url of pendingBlobPreviewUrls.values()) {
+    URL.revokeObjectURL(url);
+  }
+  pendingBlobPreviewUrls.clear();
+}
+
 /**
  * Uploads an image directly to R2 via /api/attachments (after WebP compression).
  * If offline or network fails, queues the compressed WebP blob in IndexedDB `pending_blobs`

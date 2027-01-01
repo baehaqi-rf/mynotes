@@ -51,11 +51,12 @@ export const ExcelAndMediaExtension = Extension.create<ExcelAndMediaOptions>({
     const options = this.options;
 
     const handleImageFile = async (file: File | Blob, fileName: string) => {
-      const noteId = options.getNoteId();
-      if (!noteId) return;
+      const startNoteId = options.getNoteId();
+      if (!startNoteId) return;
       options.onToast?.('Compressing image to WebP…');
       try {
-        const result = await uploadOrQueueImage(noteId, file, fileName);
+        const result = await uploadOrQueueImage(startNoteId, file, fileName);
+        if (editor.isDestroyed || options.getNoteId() !== startNoteId) return;
         editor
           .chain()
           .focus()
@@ -79,7 +80,7 @@ export const ExcelAndMediaExtension = Extension.create<ExcelAndMediaOptions>({
      * base64 `data:image/...` URIs into WebP attachments (R2 or offline queue).
      */
     const handleRichDocumentWithEmbeddedImages = async (rawHtml: string) => {
-      const noteId = options.getNoteId();
+      const startNoteId = options.getNoteId();
       const cleanedHtml = sanitizePastedDocumentHtml(rawHtml);
       const doc = new DOMParser().parseFromString(cleanedHtml, 'text/html');
       const dataImages = Array.from(doc.body.querySelectorAll('img')).filter((img) =>
@@ -87,9 +88,10 @@ export const ExcelAndMediaExtension = Extension.create<ExcelAndMediaOptions>({
       );
 
       let uploadedCount = 0;
-      if (dataImages.length > 0 && noteId) {
+      if (dataImages.length > 0 && startNoteId) {
         options.onToast?.(`Processing ${dataImages.length} embedded image(s) to WebP…`);
         for (let i = 0; i < dataImages.length; i++) {
+          if (editor.isDestroyed || options.getNoteId() !== startNoteId) return;
           const img = dataImages[i];
           const src = img.getAttribute('src') ?? '';
           const blob = dataUriToBlob(src);
@@ -99,7 +101,7 @@ export const ExcelAndMediaExtension = Extension.create<ExcelAndMediaOptions>({
           }
           try {
             const alt = (img.getAttribute('alt') || `pasted-image-${i + 1}`).trim();
-            const result = await uploadOrQueueImage(noteId, blob, `${alt}.png`);
+            const result = await uploadOrQueueImage(startNoteId, blob, `${alt}.png`);
             img.setAttribute('src', result.src);
             uploadedCount++;
           } catch {
@@ -111,6 +113,8 @@ export const ExcelAndMediaExtension = Extension.create<ExcelAndMediaOptions>({
         // Strip base64 images if no active noteId
         dataImages.forEach((img) => img.remove());
       }
+
+      if (editor.isDestroyed || options.getNoteId() !== startNoteId) return;
 
       editor
         .chain()
@@ -124,12 +128,15 @@ export const ExcelAndMediaExtension = Extension.create<ExcelAndMediaOptions>({
     };
 
     const handleSpreadsheetFile = async (file: File) => {
+      const startNoteId = options.getNoteId();
       try {
         const { parseCsvText, parseXlsxArrayBuffer } = await import('@/editor/xlsxParser');
         const lower = file.name.toLowerCase();
         const payload = lower.endsWith('.csv')
           ? parseCsvText(await file.text(), file.name)
           : parseXlsxArrayBuffer(await file.arrayBuffer(), file.name);
+
+        if (editor.isDestroyed || options.getNoteId() !== startNoteId) return;
 
         editor
           .chain()
@@ -224,7 +231,7 @@ export const ExcelAndMediaExtension = Extension.create<ExcelAndMediaOptions>({
 
             // 3. Rich HTML document with embedded base64 data:image/... URIs:
             //    Upload images to WebP/R2 AND preserve 100% of the document's text, headings, lists, and tables
-            if (html && /src=["']data:image\//i.test(html)) {
+            if (html && /src\s*=\s*["']?\s*data:image\//i.test(html)) {
               event.preventDefault();
               void handleRichDocumentWithEmbeddedImages(html);
               return true;

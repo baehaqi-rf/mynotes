@@ -816,7 +816,7 @@ describe('runWeeklyGarbageCollection cross-note R2 safety & OAuth cleanup', () =
                     meta: { changes: 0 },
                   };
                 }
-                if (s.startsWith('SELECT id, content_md, content_json FROM notes WHERE deleted_at IS NULL')) {
+                if (s.startsWith('SELECT id, content_md, content_json FROM notes')) {
                   return {
                     success: true,
                     results: [

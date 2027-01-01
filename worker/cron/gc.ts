@@ -2,7 +2,7 @@ import type { Env } from '../types';
 
 const NINETY_DAYS_MS = 90 * 24 * 60 * 60 * 1000;
 const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
-const SCAN_PAGE_SIZE = 100;
+const SCAN_PAGE_SIZE = 20;
 const DELETE_BATCH_SIZE = 50;
 
 export interface GcSummary {
@@ -96,11 +96,15 @@ export async function runWeeklyGarbageCollection(
   }
 
   if (unreferenced.size > 0) {
-    // Scan ALL active notes in pages
+    // Scan ALL surviving notes (including soft-deleted notes still recoverable in Trash)
+    // and pre-filter to rows referencing attachments so large attachment-free notes are never loaded into memory.
     let lastNoteId = '';
     while (unreferenced.size > 0) {
       const page = await env.DB.prepare(
-        'SELECT id, content_md, content_json FROM notes WHERE deleted_at IS NULL AND id > ? ORDER BY id ASC LIMIT ?',
+        `SELECT id, content_md, content_json FROM notes
+         WHERE id > ?
+           AND (instr(content_md, '/api/attachments/') > 0 OR instr(content_json, '/api/attachments/') > 0)
+         ORDER BY id ASC LIMIT ?`,
       )
         .bind(lastNoteId, SCAN_PAGE_SIZE)
         .all<{ id?: string; content_md?: string | null; content_json?: string | null }>();
@@ -114,11 +118,14 @@ export async function runWeeklyGarbageCollection(
       lastNoteId = nextId;
     }
 
-    // Scan ALL note_revisions in pages
+    // Scan ALL note_revisions referencing attachments in small memory-safe pages
     let lastRevId = '';
     while (unreferenced.size > 0) {
       const page = await env.DB.prepare(
-        'SELECT id, content_md, content_json FROM note_revisions WHERE id > ? ORDER BY id ASC LIMIT ?',
+        `SELECT id, content_md, content_json FROM note_revisions
+         WHERE id > ?
+           AND (instr(content_md, '/api/attachments/') > 0 OR instr(content_json, '/api/attachments/') > 0)
+         ORDER BY id ASC LIMIT ?`,
       )
         .bind(lastRevId, SCAN_PAGE_SIZE)
         .all<{ id?: string; content_md?: string | null; content_json?: string | null }>();

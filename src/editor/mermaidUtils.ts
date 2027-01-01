@@ -56,18 +56,43 @@ export const MERMAID_TEMPLATES: MermaidTemplate[] = [
 ];
 
 const MERMAID_HEADER_REGEX =
-  /^\s*(?:%%\{[\s\S]*?\}%%\s*)?(?:flowchart|graph)\s+(?:TB|TD|BT|RL|LR)\b|^\s*(?:%%\{[\s\S]*?\}%%\s*)?(?:sequenceDiagram|stateDiagram(?:-v2)?|erDiagram|classDiagram|journey|gantt|pie(?:\s+showData)?|mindmap|gitGraph|timeline|quadrantChart|C4Context|block-beta)\b/i;
+  /^(?:flowchart(?:\s+(?:TB|TD|BT|RL|LR))?|graph\s+(?:TB|TD|BT|RL|LR)|sequenceDiagram|stateDiagram(?:-v2)?|erDiagram|classDiagram|journey|gantt|pie(?:\s+showData)?|mindmap|gitGraph|timeline|quadrantChart|C4Context|C4Container|C4Component|block-beta|xychart-beta|sankey-beta|architecture-beta|kanban|packet-beta)\b/i;
+
+function stripLeadingMermaidPreamble(code: string): string {
+  let rest = code.trimStart();
+  // Optional YAML frontmatter block
+  if (rest.startsWith('---')) {
+    const fmMatch = rest.match(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/);
+    if (fmMatch) {
+      rest = rest.slice(fmMatch[0].length).trimStart();
+    }
+  }
+  // Strip any leading %%{init:...}%% directives or %% line comments
+  while (rest.startsWith('%%')) {
+    if (rest.startsWith('%%{')) {
+      const endIdx = rest.indexOf('}%%');
+      if (endIdx === -1) break;
+      rest = rest.slice(endIdx + 3).trimStart();
+    } else {
+      const nl = rest.indexOf('\n');
+      if (nl === -1) return '';
+      rest = rest.slice(nl + 1).trimStart();
+    }
+  }
+  return rest;
+}
 
 export function isMermaidSyntax(code: string): boolean {
-  const sample = code.trim();
-  if (!sample) return false;
-  return MERMAID_HEADER_REGEX.test(sample);
+  const body = stripLeadingMermaidPreamble(code);
+  if (!body) return false;
+  return MERMAID_HEADER_REGEX.test(body);
 }
 
 /**
- * Sanitizes Mermaid SVG output before injecting into the DOM via dangerouslySetInnerHTML.
- * Removes scripts, event handlers, foreignObject HTML payloads, and unsafe URIs while
- * keeping crisp vector geometry, text labels, markers, and scoped Mermaid CSS rules.
+ * Sanitizes Mermaid SVG output before rendering.
+ * Removes scripts, event handlers, foreignObject HTML payloads, CSS @import rules,
+ * and any external/data/javascript url() references inside inline SVG <style> tags
+ * while keeping internal SVG fragment references like `url(#arrowhead)`.
  */
 export function sanitizeMermaidSvg(rawSvg: string): string {
   const cleaned = DOMPurify.sanitize(rawSvg, {
@@ -77,10 +102,9 @@ export function sanitizeMermaidSvg(rawSvg: string): string {
     FORBID_ATTR: ['onload', 'onerror', 'onclick', 'onmouseover', 'onfocus', 'onblur'],
   });
 
-  // Neutralize any CSS @import or external/javascript url() inside inline SVG <style> tags
   return cleaned
-    .replace(/@import[^;]*;/gi, '')
-    .replace(/url\(\s*['"]?\s*(?:javascript:|data:text\/html|https?:\/\/)[^)]*\)/gi, 'none');
+    .replace(/@import[^\n;]*;?/gi, '')
+    .replace(/url\(\s*['"]?\s*(?!#)[^)]*\)/gi, 'none');
 }
 
 export function detectIsDarkTheme(): boolean {
