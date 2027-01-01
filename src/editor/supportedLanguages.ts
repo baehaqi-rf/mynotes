@@ -1,3 +1,5 @@
+import { isMermaidSyntax } from '@/editor/mermaidUtils';
+
 export interface CodeLanguageOption {
   id: string;
   label: string;
@@ -5,6 +7,7 @@ export interface CodeLanguageOption {
 
 export const SUPPORTED_LANGUAGES: CodeLanguageOption[] = [
   { id: 'auto', label: 'Auto-detect' },
+  { id: 'mermaid', label: 'Mermaid Diagram' },
   { id: 'plaintext', label: 'Plain Text' },
   { id: 'typescript', label: 'TypeScript' },
   { id: 'javascript', label: 'JavaScript' },
@@ -38,6 +41,7 @@ const LANG_ALIASES: Record<string, string> = {
   py: 'python',
   yml: 'yaml',
   md: 'markdown',
+  mmd: 'mermaid',
   rs: 'rust',
   'c++': 'cpp',
   text: 'plaintext',
@@ -57,6 +61,11 @@ export function normalizeLanguage(lang: string | null | undefined): string {
 export function detectCodeLanguage(code: string): string {
   const sample = code.trim();
   if (!sample) return 'plaintext';
+
+  // Mermaid flowchart / sequence / ERD / state diagrams
+  if (isMermaidSyntax(sample)) {
+    return 'mermaid';
+  }
 
   // JSON
   if (

@@ -35,6 +35,7 @@ import {
   Table as TableIcon,
   Tag,
   Trash2,
+  Workflow,
   X,
 } from 'lucide-react';
 import {
@@ -49,6 +50,7 @@ import type { LocalNote } from '@/db/dexie';
 import { ShikiCodeBlock } from '@/editor/CodeBlockNode';
 import { DataGridNode } from '@/editor/DataGridNode';
 import { ExcelAndMediaExtension } from '@/editor/ExcelAndMediaPlugin';
+import { MERMAID_TEMPLATES } from '@/editor/mermaidUtils';
 import { PendingAwareImage } from '@/editor/PendingImageNode';
 import { ScrollbarGuardExtension } from '@/editor/ScrollbarGuardExtension';
 import { SlashCommandOverlay } from '@/editor/SlashCommandMenu';
@@ -694,6 +696,23 @@ export function NoteEditor({
       .run();
   }, [editor]);
 
+  const handleInsertFlowchart = useCallback(() => {
+    if (!editor) return;
+    editor
+      .chain()
+      .focus()
+      .insertContent([
+        {
+          type: 'codeBlock',
+          attrs: { language: 'mermaid' },
+          content: [{ type: 'text', text: MERMAID_TEMPLATES[0].code }],
+        },
+        { type: 'paragraph' },
+      ])
+      .run();
+    onToast('Inserted Flowchart (Mermaid) diagram');
+  }, [editor, onToast]);
+
   const handleRawMarkdownChange = (nextMd: string) => {
     setRawMarkdown(nextMd);
     rawMarkdownRef.current = nextMd;
@@ -897,6 +916,13 @@ export function NoteEditor({
                 label="Code block (Shiki)"
               >
                 <Code2 className="h-4 w-4" />
+              </ToolbarButton>
+              <ToolbarButton
+                active={editor.isActive('codeBlock', { language: 'mermaid' })}
+                onClick={handleInsertFlowchart}
+                label="Insert Flowchart (Mermaid diagram)"
+              >
+                <Workflow className="h-4 w-4" />
               </ToolbarButton>
               <ToolbarButton
                 active={editor.isActive('table')}

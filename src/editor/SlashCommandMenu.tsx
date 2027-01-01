@@ -3,6 +3,7 @@ import type { Editor } from '@tiptap/core';
 import {
   CheckSquare,
   Code2,
+  GitBranch,
   Heading1,
   Heading2,
   Heading3,
@@ -13,7 +14,9 @@ import {
   Quote,
   Sheet,
   Table,
+  Workflow,
 } from 'lucide-react';
+import { MERMAID_TEMPLATES } from '@/editor/mermaidUtils';
 
 export interface SlashCommandItem {
   id: string;
@@ -22,6 +25,22 @@ export interface SlashCommandItem {
   keywords: string[];
   icon: React.ComponentType<{ className?: string }>;
   action: (editor: Editor, triggerImageUpload: () => void) => void;
+}
+
+function insertMermaidTemplate(editor: Editor, templateId: string) {
+  const tpl = MERMAID_TEMPLATES.find((t) => t.id === templateId) ?? MERMAID_TEMPLATES[0];
+  editor
+    .chain()
+    .focus()
+    .insertContent([
+      {
+        type: 'codeBlock',
+        attrs: { language: 'mermaid' },
+        content: [{ type: 'text', text: tpl.code }],
+      },
+      { type: 'paragraph' },
+    ])
+    .run();
 }
 
 const SLASH_COMMANDS: SlashCommandItem[] = [
@@ -74,6 +93,30 @@ const SLASH_COMMANDS: SlashCommandItem[] = [
     action: (editor) => editor.chain().focus().toggleOrderedList().run(),
   },
   {
+    id: 'flowchart',
+    title: 'Flowchart (Mermaid)',
+    description: 'Diagram alur kotak & panah untuk PRD',
+    keywords: ['mermaid', 'flowchart', 'flow', 'diagram', 'alur', 'prd', 'kotak'],
+    icon: Workflow,
+    action: (editor) => insertMermaidTemplate(editor, 'flowchart'),
+  },
+  {
+    id: 'sequence',
+    title: 'Sequence Diagram (Mermaid)',
+    description: 'Alur interaksi user, API, dan database',
+    keywords: ['sequence', 'mermaid', 'api', 'diagram', 'alur'],
+    icon: GitBranch,
+    action: (editor) => insertMermaidTemplate(editor, 'sequence'),
+  },
+  {
+    id: 'erd',
+    title: 'ERD Diagram (Mermaid)',
+    description: 'Diagram relasi tabel database',
+    keywords: ['erd', 'database', 'schema', 'mermaid', 'diagram'],
+    icon: Table,
+    action: (editor) => insertMermaidTemplate(editor, 'erd'),
+  },
+  {
     id: 'code',
     title: 'Code Block',
     description: 'Syntax-highlighted code with Shiki',
@@ -83,7 +126,7 @@ const SLASH_COMMANDS: SlashCommandItem[] = [
   },
   {
     id: 'table',
-    title: 'Table (Small ≤ 50 rows)',
+    title: 'Table (≤ 250 rows)',
     description: 'Interactive 3×3 Markdown table',
     keywords: ['table', 'excel', 'grid'],
     icon: Table,

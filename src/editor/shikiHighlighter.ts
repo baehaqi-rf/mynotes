@@ -238,6 +238,9 @@ export async function tokenizeCode(code: string, rawLang: string): Promise<Shiki
   if (!code) return [];
   const resolvedLang =
     normalizeLanguage(rawLang) === 'auto' ? detectCodeLanguage(code) : normalizeLanguage(rawLang);
+  if (resolvedLang === 'mermaid') {
+    return [];
+  }
   const loadedLang = await ensureLanguageLoaded(resolvedLang);
 
   if (loadedLang === 'plaintext') {

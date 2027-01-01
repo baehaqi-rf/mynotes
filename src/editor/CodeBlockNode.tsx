@@ -1,14 +1,19 @@
-import { useCallback, useEffect, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useState } from 'react';
 import CodeBlock from '@tiptap/extension-code-block';
 import { NodeViewContent, NodeViewWrapper, ReactNodeViewRenderer, type NodeViewProps } from '@tiptap/react';
 import { Plugin, PluginKey } from '@tiptap/pm/state';
 import { Decoration, DecorationSet } from '@tiptap/pm/view';
 import { Check, Copy, Hash, WrapText } from 'lucide-react';
+import { MERMAID_TEMPLATES } from '@/editor/mermaidUtils';
 import {
   SUPPORTED_LANGUAGES,
   detectCodeLanguage,
   normalizeLanguage,
 } from '@/editor/supportedLanguages';
+
+const LazyMermaidPreview = lazy(() =>
+  import('@/editor/MermaidPreview').then((mod) => ({ default: mod.MermaidPreview })),
+);
 
 const shikiPluginKey = new PluginKey<DecorationSet>('shiki-code-highlight');
 
@@ -122,7 +127,9 @@ function createShikiProseMirrorPlugin() {
   });
 }
 
-function CodeBlockView({ node, updateAttributes, extension }: NodeViewProps) {
+type MermaidViewMode = 'preview' | 'split' | 'code';
+
+function CodeBlockView({ node, updateAttributes, extension, editor, getPos }: NodeViewProps) {
   const [copied, setCopied] = useState(false);
   const rawLang = String(node.attrs.language ?? 'auto');
   const [showLineNumbers, setShowLineNumbers] = useState(() =>
@@ -134,6 +141,11 @@ function CodeBlockView({ node, updateAttributes, extension }: NodeViewProps) {
 
   const detectedLang =
     normalizeLanguage(rawLang) === 'auto' ? detectCodeLanguage(codeText) : normalizeLanguage(rawLang);
+  const isMermaid = detectedLang === 'mermaid';
+
+  const [mermaidMode, setMermaidMode] = useState<MermaidViewMode>(() =>
+    codeText.trim().length > 0 ? 'preview' : 'split',
+  );
 
   const onToast = extension.options.onToast as ((msg: string) => void) | undefined;
 
@@ -141,11 +153,36 @@ function CodeBlockView({ node, updateAttributes, extension }: NodeViewProps) {
     try {
       await navigator.clipboard.writeText(codeText);
       setCopied(true);
-      onToast?.('Code copied to clipboard');
+      onToast?.(isMermaid ? 'Mermaid code copied' : 'Code copied to clipboard');
     } catch {
       onToast?.('Failed to copy code');
     }
-  }, [codeText, onToast]);
+  }, [codeText, isMermaid, onToast]);
+
+  const handleApplyTemplate = useCallback(
+    (templateId: string) => {
+      const template = MERMAID_TEMPLATES.find((t) => t.id === templateId);
+      if (!template || typeof getPos !== 'function') return;
+      const pos = getPos();
+      if (typeof pos !== 'number') return;
+      const from = pos + 1;
+      const to = pos + node.nodeSize - 1;
+      editor
+        .chain()
+        .focus()
+        .command(({ tr, state }) => {
+          const textNode = state.schema.text(template.code);
+          tr.replaceWith(from, to, textNode);
+          return true;
+        })
+        .run();
+      if (rawLang !== 'mermaid') {
+        updateAttributes({ language: 'mermaid' });
+      }
+      setMermaidMode('split');
+    },
+    [editor, getPos, node.nodeSize, rawLang, updateAttributes],
+  );
 
   useEffect(() => {
     if (!copied) return;
@@ -159,13 +196,16 @@ function CodeBlockView({ node, updateAttributes, extension }: NodeViewProps) {
         contentEditable={false}
         className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--surface-code-header)] px-3 py-1.5 text-xs select-none"
       >
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <select
             aria-label="Code block language"
-            value={rawLang || 'auto'}
+            value={normalizeLanguage(rawLang) === 'auto' ? 'auto' : normalizeLanguage(rawLang)}
             onChange={(e) => {
               if (e.target.value !== (rawLang || 'auto')) {
                 updateAttributes({ language: e.target.value });
+                if (e.target.value === 'mermaid') {
+                  setMermaidMode(codeText.trim().length > 0 ? 'preview' : 'split');
+                }
               }
             }}
             className="rounded-md border border-[var(--border-subtle)] bg-[var(--surface-elevated)] px-2 py-0.5 font-mono text-[11px] font-medium text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
@@ -176,41 +216,95 @@ function CodeBlockView({ node, updateAttributes, extension }: NodeViewProps) {
               </option>
             ))}
           </select>
-          <span className="font-mono text-[11px] text-[var(--text-muted)]">
-            {lineCount} {lineCount === 1 ? 'line' : 'lines'}
-          </span>
+
+          {isMermaid ? (
+            <>
+              <div
+                role="group"
+                aria-label="Diagram view mode"
+                className="inline-flex items-center rounded-md border border-[var(--border-subtle)] bg-[var(--surface-base)] p-0.5 text-[11px]"
+              >
+                {(['preview', 'split', 'code'] as const).map((mode) => (
+                  <button
+                    key={mode}
+                    type="button"
+                    onClick={() => setMermaidMode(mode)}
+                    aria-pressed={mermaidMode === mode}
+                    className={`rounded px-2 py-0.5 font-medium capitalize transition-colors ${
+                      mermaidMode === mode
+                        ? 'bg-[var(--accent)] text-white'
+                        : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                    }`}
+                  >
+                    {mode}
+                  </button>
+                ))}
+              </div>
+
+              {mermaidMode !== 'preview' && (
+                <select
+                  aria-label="Insert Mermaid template"
+                  defaultValue=""
+                  onChange={(e) => {
+                    if (e.target.value) {
+                      handleApplyTemplate(e.target.value);
+                      e.target.value = '';
+                    }
+                  }}
+                  className="rounded-md border border-[var(--border-subtle)] bg-[var(--surface-base)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-secondary)] outline-none hover:border-[var(--border-strong)]"
+                >
+                  <option value="" disabled>
+                    Template…
+                  </option>
+                  {MERMAID_TEMPLATES.map((tpl) => (
+                    <option key={tpl.id} value={tpl.id}>
+                      {tpl.label}
+                    </option>
+                  ))}
+                </select>
+              )}
+            </>
+          ) : (
+            <span className="font-mono text-[11px] text-[var(--text-muted)]">
+              {lineCount} {lineCount === 1 ? 'line' : 'lines'}
+            </span>
+          )}
         </div>
 
         <div className="flex items-center gap-1">
-          <button
-            type="button"
-            onClick={() => setShowLineNumbers((prev) => !prev)}
-            title="Toggle line numbers"
-            aria-pressed={showLineNumbers}
-            className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition-colors ${
-              showLineNumbers
-                ? 'bg-[var(--surface-active)] text-[var(--text-primary)]'
-                : 'text-[var(--text-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]'
-            }`}
-          >
-            <Hash className="h-3.5 w-3.5" />
-            <span className="hidden sm:inline">Lines</span>
-          </button>
+          {(!isMermaid || mermaidMode !== 'preview') && (
+            <>
+              <button
+                type="button"
+                onClick={() => setShowLineNumbers((prev) => !prev)}
+                title="Toggle line numbers"
+                aria-pressed={showLineNumbers}
+                className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition-colors ${
+                  showLineNumbers
+                    ? 'bg-[var(--surface-active)] text-[var(--text-primary)]'
+                    : 'text-[var(--text-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                <Hash className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">Lines</span>
+              </button>
 
-          <button
-            type="button"
-            onClick={() => setWordWrap((prev) => !prev)}
-            title="Toggle word wrap"
-            aria-pressed={wordWrap}
-            className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition-colors ${
-              wordWrap
-                ? 'bg-[var(--surface-active)] text-[var(--text-primary)]'
-                : 'text-[var(--text-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]'
-            }`}
-          >
-            <WrapText className="h-3.5 w-3.5" />
-            <span className="hidden sm:inline">Wrap</span>
-          </button>
+              <button
+                type="button"
+                onClick={() => setWordWrap((prev) => !prev)}
+                title="Toggle word wrap"
+                aria-pressed={wordWrap}
+                className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition-colors ${
+                  wordWrap
+                    ? 'bg-[var(--surface-active)] text-[var(--text-primary)]'
+                    : 'text-[var(--text-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                <WrapText className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">Wrap</span>
+              </button>
+            </>
+          )}
 
           <button
             type="button"
@@ -232,25 +326,52 @@ function CodeBlockView({ node, updateAttributes, extension }: NodeViewProps) {
         </div>
       </div>
 
-      <div className="relative flex overflow-x-auto font-mono text-[13px] leading-[1.65]">
-        {showLineNumbers && (
-          <div
-            aria-hidden="true"
-            contentEditable={false}
-            className="flex shrink-0 flex-col border-r border-[var(--border-subtle)] bg-[var(--surface-code-header)]/50 px-3 py-3 text-right text-[12px] leading-[1.65] text-[var(--text-muted)] select-none"
-          >
-            {Array.from({ length: lineCount }, (_, idx) => (
-              <span key={idx}>{idx + 1}</span>
-            ))}
-          </div>
-        )}
-        <pre
-          className={`m-0 flex-1 p-3 font-mono text-[13px] leading-[1.65] ${
-            wordWrap ? 'whitespace-pre-wrap break-words' : 'whitespace-pre'
+      {/* Keep NodeViewContent mounted at all times so ProseMirror never loses cursor or content */}
+      <div
+        className={
+          isMermaid && mermaidMode === 'split'
+            ? 'grid grid-cols-1 divide-y divide-[var(--border-subtle)] lg:grid-cols-2 lg:divide-x lg:divide-y-0'
+            : ''
+        }
+      >
+        <div
+          className={`relative overflow-x-auto font-mono text-[13px] leading-[1.65] ${
+            isMermaid && mermaidMode === 'preview' ? 'hidden' : 'flex'
           }`}
         >
-          <NodeViewContent as="code" className="block min-w-full outline-none" />
-        </pre>
+          {showLineNumbers && (
+            <div
+              aria-hidden="true"
+              contentEditable={false}
+              className="flex shrink-0 flex-col border-r border-[var(--border-subtle)] bg-[var(--surface-code-header)]/50 px-3 py-3 text-right text-[12px] leading-[1.65] text-[var(--text-muted)] select-none"
+            >
+              {Array.from({ length: lineCount }, (_, idx) => (
+                <span key={idx}>{idx + 1}</span>
+              ))}
+            </div>
+          )}
+          <pre
+            className={`m-0 flex-1 p-3 font-mono text-[13px] leading-[1.65] ${
+              wordWrap ? 'whitespace-pre-wrap break-words' : 'whitespace-pre'
+            }`}
+          >
+            <NodeViewContent as="code" className="block min-w-full outline-none" />
+          </pre>
+        </div>
+
+        {isMermaid && mermaidMode !== 'code' && (
+          <div contentEditable={false} className="min-w-0 select-none">
+            <Suspense
+              fallback={
+                <div className="flex min-h-[120px] items-center justify-center p-4 text-xs text-[var(--text-muted)]">
+                  Memuat Mermaid renderer…
+                </div>
+              }
+            >
+              <LazyMermaidPreview code={codeText} onToast={onToast} />
+            </Suspense>
+          </div>
+        )}
       </div>
     </NodeViewWrapper>
   );
