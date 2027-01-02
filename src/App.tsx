@@ -19,6 +19,12 @@ import type {
   NoteRevisionRecord,
 } from '@shared/types';
 import {
+  extractFrontmatterTags,
+  getFrontmatterProperty,
+  joinFrontmatter,
+  splitFrontmatter,
+} from '@shared/frontmatter';
+import {
   buildDailyNoteTemplate,
   DAILY_NOTES_FOLDER_NAME,
   formatWibDate,
@@ -58,17 +64,6 @@ const LockWipeModal = lazy(() =>
 );
 
 const THEME_STORAGE_KEY = 'mynotes-theme-pref';
-
-function stripFrontmatter(md: string): { title?: string; body: string } {
-  const match = md.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?/);
-  if (!match) return { body: md };
-  const fm = match[1];
-  const titleMatch = fm.match(/^title:\s*["']?(.+?)["']?\s*$/m);
-  return {
-    title: titleMatch?.[1]?.trim(),
-    body: md.slice(match[0].length),
-  };
-}
 
 export function App() {
   const folders = useLiveQuery(() => db.folders.toArray(), [], [] as LocalFolder[]);
@@ -312,7 +307,11 @@ export function App() {
       let lastImportedId: string | null = null;
       for (const file of files) {
         const rawText = await file.text();
-        const { title: fmTitle, body } = stripFrontmatter(rawText);
+        const { rawBlock, body, properties } = splitFrontmatter(rawText);
+        const fmTitle =
+          getFrontmatterProperty(properties, 'title')?.value.trim() ||
+          getFrontmatterProperty(properties, 'name')?.value.trim();
+        const fmTags = extractFrontmatterTags(properties);
         const headingMatch = body.match(/^#\s+(.+)$/m);
         const derivedTitle =
           fmTitle || headingMatch?.[1]?.trim() || file.name.replace(/\.(md|markdown)$/i, '');
@@ -329,8 +328,8 @@ export function App() {
                 : null,
           title: derivedTitle || 'Imported Note',
           content_json: '{}', // Parsed seamlessly into Tiptap on mount
-          content_md: body.trim(),
-          tags: [],
+          content_md: rawBlock ? joinFrontmatter(rawBlock, body.trim()) : body.trim(),
+          tags: fmTags,
           is_pinned: false,
           version: 1,
           sync_seq: 0,

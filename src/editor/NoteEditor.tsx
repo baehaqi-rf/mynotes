@@ -39,6 +39,11 @@ import {
   X,
 } from 'lucide-react';
 import {
+  joinFrontmatter,
+  splitFrontmatter,
+  type FrontmatterProperty,
+} from '@shared/frontmatter';
+import {
   buildNoteExcerpt,
   classifyParaCategory,
   fuzzyWikiKey,
@@ -50,6 +55,7 @@ import type { LocalNote } from '@/db/dexie';
 import { ShikiCodeBlock } from '@/editor/CodeBlockNode';
 import { DataGridNode } from '@/editor/DataGridNode';
 import { ExcelAndMediaExtension } from '@/editor/ExcelAndMediaPlugin';
+import { FrontmatterProperties } from '@/editor/FrontmatterProperties';
 import { MERMAID_TEMPLATES } from '@/editor/mermaidUtils';
 import { PendingAwareImage } from '@/editor/PendingImageNode';
 import { ScrollbarGuardExtension } from '@/editor/ScrollbarGuardExtension';
@@ -204,6 +210,9 @@ export function NoteEditor({
   const [hasWideContent, setHasWideContent] = useState(false);
   const [isInTable, setIsInTable] = useState(false);
   const [hoverPreview, setHoverPreview] = useState<WikiLinkHoverPayload | null>(null);
+  const [frontmatterProps, setFrontmatterProps] = useState<FrontmatterProperty[]>(
+    () => splitFrontmatter(note.content_md).properties,
+  );
 
   const wikiLinkIndex = useMemo<WikiLinkIndex>(() => {
     const activeById = new Map<string, LocalNote>();
@@ -254,14 +263,23 @@ export function NoteEditor({
   const lastLoadedNoteIdRef = useRef<string | null>(null);
   const lastLoadedContentFlagRef = useRef<boolean>(false);
   const lastAppliedRawJsonRef = useRef<string>(note.content_json);
+  const lastAppliedRawMdRef = useRef<string>(note.content_md);
   const lastEmittedJsonRef = useRef<string>(note.content_json);
   const lastEmittedMdRef = useRef<string>(note.content_md);
   const lastEmittedTitleRef = useRef<string>(note.title);
+  const frontmatterBlockRef = useRef<string>(splitFrontmatter(note.content_md).rawBlock);
   const rawMarkdownRef = useRef<string>(note.content_md);
   const rawDirtyRef = useRef(false);
   const rawSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const syncFrontmatter = useCallback((markdown: string) => {
+    const parsed = splitFrontmatter(markdown);
+    frontmatterBlockRef.current = parsed.rawBlock;
+    setFrontmatterProps(parsed.properties);
+    return parsed;
+  }, []);
 
   useEffect(() => {
     noteIdRef.current = note.id;
@@ -399,7 +417,8 @@ export function NoteEditor({
       if (isApplyingExternalRef.current) return;
       const json = ed.getJSON();
       const contentJson = JSON.stringify(json);
-      const contentMd = serializeTiptapToMarkdown(json);
+      const bodyMd = serializeTiptapToMarkdown(json);
+      const contentMd = joinFrontmatter(frontmatterBlockRef.current, bodyMd);
       if (contentJson === lastEmittedJsonRef.current && contentMd === lastEmittedMdRef.current) {
         setIsInTable(ed.isActive('table'));
         return;
@@ -531,6 +550,7 @@ export function NoteEditor({
       }
       rawDirtyRef.current = false;
       rawMarkdownRef.current = note.content_md;
+      const { body: initialBody } = syncFrontmatter(note.content_md);
       setTitle(note.title);
       setRawMarkdown(note.content_md);
 
@@ -541,6 +561,7 @@ export function NoteEditor({
       lastLoadedContentFlagRef.current = note.is_content_loaded;
       lastEmittedTitleRef.current = note.title;
       lastAppliedRawJsonRef.current = note.content_json;
+      lastAppliedRawMdRef.current = note.content_md;
       lastEmittedJsonRef.current = note.content_json;
       lastEmittedMdRef.current = note.content_md;
 
@@ -553,7 +574,7 @@ export function NoteEditor({
         lastEmittedJsonRef.current = JSON.stringify(editor.getJSON());
         checkWideContent(parsedJson);
       } else if (note.content_md) {
-        editor.commands.setContent(parseMarkdownToTiptapHtml(note.content_md), false);
+        editor.commands.setContent(initialBody ? parseMarkdownToTiptapHtml(initialBody) : '', false);
         const hydratedJson = editor.getJSON();
         lastEmittedJsonRef.current = JSON.stringify(hydratedJson);
         checkWideContent(hydratedJson);
@@ -584,15 +605,20 @@ export function NoteEditor({
     const mdChangedWithEmptyJson =
       (!note.content_json || note.content_json === '{}') &&
       note.content_md !== lastEmittedMdRef.current;
+    const mdChangedExternally =
+      note.content_md !== lastAppliedRawMdRef.current &&
+      note.content_md !== lastEmittedMdRef.current;
 
     // Same note: re-apply content if cloud/revision restore changed content_json or updated content_md with empty JSON
     if (jsonChangedExternally || mdChangedWithEmptyJson) {
       const currentEditorJson = JSON.stringify(editor.getJSON());
       if (mdChangedWithEmptyJson || note.content_json !== currentEditorJson) {
         lastAppliedRawJsonRef.current = note.content_json;
+        lastAppliedRawMdRef.current = note.content_md;
         lastEmittedJsonRef.current = note.content_json;
         lastEmittedMdRef.current = note.content_md;
         rawMarkdownRef.current = note.content_md;
+        const { body: externalBody } = syncFrontmatter(note.content_md);
         setRawMarkdown(note.content_md);
         isApplyingExternalRef.current = true;
         const parsedJson = parseSafeJson(note.content_json);
@@ -601,7 +627,7 @@ export function NoteEditor({
           lastEmittedJsonRef.current = JSON.stringify(editor.getJSON());
           checkWideContent(parsedJson);
         } else if (note.content_md) {
-          editor.commands.setContent(parseMarkdownToTiptapHtml(note.content_md), false);
+          editor.commands.setContent(externalBody ? parseMarkdownToTiptapHtml(externalBody) : '', false);
           const hydratedJson = editor.getJSON();
           lastEmittedJsonRef.current = JSON.stringify(hydratedJson);
           checkWideContent(hydratedJson);
@@ -614,9 +640,22 @@ export function NoteEditor({
         queueMicrotask(() => {
           isApplyingExternalRef.current = false;
         });
+      } else if (mdChangedExternally) {
+        lastAppliedRawMdRef.current = note.content_md;
+        lastEmittedMdRef.current = note.content_md;
+        rawMarkdownRef.current = note.content_md;
+        syncFrontmatter(note.content_md);
+        setRawMarkdown(note.content_md);
       }
+    } else if (mdChangedExternally) {
+      // External frontmatter-only update (e.g. MCP agent updated YAML while body JSON stayed identical)
+      lastAppliedRawMdRef.current = note.content_md;
+      lastEmittedMdRef.current = note.content_md;
+      rawMarkdownRef.current = note.content_md;
+      syncFrontmatter(note.content_md);
+      setRawMarkdown(note.content_md);
     }
-  }, [note.id, note.version, note.is_content_loaded, note.title, note.content_json, note.content_md, editor, checkWideContent]);
+  }, [note.id, note.version, note.is_content_loaded, note.title, note.content_json, note.content_md, editor, checkWideContent, syncFrontmatter]);
 
   // Apply edits made in Raw Markdown mode back into Tiptap only when actually modified
   const prevRawModeRef = useRef(rawMode);
@@ -627,12 +666,14 @@ export function NoteEditor({
         rawSyncTimerRef.current = null;
       }
       const latestMd = rawMarkdownRef.current;
+      const { body: rawBody } = syncFrontmatter(latestMd);
       rawDirtyRef.current = false;
       isApplyingExternalRef.current = true;
-      const html = parseMarkdownToTiptapHtml(latestMd);
+      const html = rawBody ? parseMarkdownToTiptapHtml(rawBody) : '';
       editor.commands.setContent(html, false);
       const json = editor.getJSON();
       const contentJson = JSON.stringify(json);
+      lastAppliedRawMdRef.current = latestMd;
       lastEmittedJsonRef.current = contentJson;
       lastEmittedMdRef.current = latestMd;
       checkWideContent(json);
@@ -645,7 +686,7 @@ export function NoteEditor({
       });
     }
     prevRawModeRef.current = rawMode;
-  }, [rawMode, editor, checkWideContent]);
+  }, [rawMode, editor, checkWideContent, syncFrontmatter]);
 
   const handleTitleChange = (nextTitle: string) => {
     setTitle(nextTitle);
@@ -739,11 +780,13 @@ export function NoteEditor({
           return;
         }
         const latestMd = rawMarkdownRef.current;
-        const html = parseMarkdownToTiptapHtml(latestMd);
+        const { body: rawBody } = syncFrontmatter(latestMd);
+        const html = rawBody ? parseMarkdownToTiptapHtml(rawBody) : '';
         isApplyingExternalRef.current = true;
         editor.commands.setContent(html, false);
         const json = editor.getJSON();
         const contentJson = JSON.stringify(json);
+        lastAppliedRawMdRef.current = latestMd;
         lastEmittedJsonRef.current = contentJson;
         lastEmittedMdRef.current = latestMd;
         rawDirtyRef.current = false;
@@ -1200,6 +1243,13 @@ export function NoteEditor({
               )}
             </form>
           </div>
+
+          {!rawMode && note.is_content_loaded && frontmatterProps.length > 0 && (
+            <FrontmatterProperties
+              properties={frontmatterProps}
+              onEditRaw={onToggleRawMode}
+            />
+          )}
 
           {!note.is_content_loaded ? (
             contentLoadFailed ? (

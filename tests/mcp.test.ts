@@ -498,6 +498,18 @@ function createInMemoryMcpEnv(overrides?: Partial<Env>) {
       return { results: Array.from(notes.values()) };
     }
 
+    if (
+      s.startsWith(
+        'SELECT id, folder_id, title, content_md, tags, is_pinned, version, updated_at, created_at, deleted_at FROM notes WHERE deleted_at IS NULL',
+      )
+    ) {
+      const rows = Array.from(notes.values())
+        .filter((n) => n.deleted_at === null)
+        .sort((a, b) => b.is_pinned - a.is_pinned || b.updated_at - a.updated_at)
+        .slice(0, 200);
+      return { results: rows };
+    }
+
     if (s.startsWith('SELECT id, title, updated_at FROM notes WHERE deleted_at IS NULL')) {
       const rows = Array.from(notes.values())
         .filter((n) => n.deleted_at === null)
@@ -748,9 +760,14 @@ describe('MyNotes Streamable HTTP MCP Server (/mcp)', () => {
     });
     expect(initRes.status).toBe(200);
     const initJson = (await initRes.json()) as {
-      result: { protocolVersion: string; serverInfo: { name: string } };
+      result: {
+        protocolVersion: string;
+        capabilities: { prompts?: { listChanged?: boolean } };
+        serverInfo: { name: string };
+      };
     };
     expect(initJson.result.protocolVersion).toBe('2025-03-26');
+    expect(initJson.result.capabilities.prompts).toEqual({ listChanged: false });
     expect(initJson.result.serverInfo.name).toBe('mynotes-mcp');
 
     const notifRes = await rpc(app, env, { jsonrpc: '2.0', method: 'notifications/initialized' });
@@ -1242,5 +1259,226 @@ describe('MyNotes Streamable HTTP MCP Server (/mcp)', () => {
     const projLinks = noteLinks.filter((l) => l.source_note_id === 'n-ref-proj');
     expect(projLinks.length).toBe(1);
     expect(projLinks[0].target_title).toBe('Projects/Project Summary');
+  });
+
+  it('exposes #skill/#prompt notes and Skills/Prompts folder notes via MCP prompts/list and prompts/get with notes:read scope check', async () => {
+    const app = createApp();
+    const { env, folders, notes } = createInMemoryMcpEnv();
+
+    folders.set('f-skills', {
+      id: 'f-skills',
+      name: 'AI Skills',
+      parent_id: null,
+      sort_order: 0,
+      sync_seq: 1,
+      created_at: 1,
+      updated_at: 1,
+      deleted_at: null,
+    });
+    folders.set('f-prompts', {
+      id: 'f-prompts',
+      name: 'Prompts',
+      parent_id: null,
+      sort_order: 1,
+      sync_seq: 2,
+      created_at: 1,
+      updated_at: 1,
+      deleted_at: null,
+    });
+
+    notes.set('n-skill-1', {
+      id: 'n-skill-1',
+      folder_id: 'f-skills',
+      title: 'PRD Writer SKILL',
+      content_json: '{}',
+      content_md: [
+        '---',
+        'name: prd-writer',
+        'description: Draft concise PRDs with flowcharts',
+        '---',
+        '',
+        'Write a PRD for {{feature}} targeting {{audience}}.',
+      ].join('\n'),
+      tags: '["skill"]',
+      is_pinned: 1,
+      version: 1,
+      sync_seq: 3,
+      created_at: 1,
+      updated_at: 100,
+      deleted_at: null,
+    });
+
+    notes.set('n-prompt-1', {
+      id: 'n-prompt-1',
+      folder_id: 'f-prompts',
+      title: 'Prompt: Bug Triage',
+      content_json: '{}',
+      content_md: 'Investigate {{error_msg}} inside {{module}}.',
+      tags: '[]',
+      is_pinned: 0,
+      version: 1,
+      sync_seq: 4,
+      created_at: 1,
+      updated_at: 90,
+      deleted_at: null,
+    });
+
+    notes.set('n-tag-prompt', {
+      id: 'n-tag-prompt',
+      folder_id: null,
+      title: 'Code Review Checklist',
+      content_json: '{}',
+      content_md: 'Review {{repo}} for security issues.',
+      tags: '["prompt"]',
+      is_pinned: 0,
+      version: 1,
+      sync_seq: 5,
+      created_at: 1,
+      updated_at: 80,
+      deleted_at: null,
+    });
+
+    notes.set('n-regular', {
+      id: 'n-regular',
+      folder_id: null,
+      title: 'Grocery List',
+      content_json: '{}',
+      content_md: 'Milk, coffee, eggs',
+      tags: '["personal"]',
+      is_pinned: 0,
+      version: 1,
+      sync_seq: 6,
+      created_at: 1,
+      updated_at: 200,
+      deleted_at: null,
+    });
+
+    notes.set('n-trashed-skill', {
+      id: 'n-trashed-skill',
+      folder_id: 'f-skills',
+      title: 'Deleted Skill',
+      content_json: '{}',
+      content_md: 'Should not appear',
+      tags: '["skill"]',
+      is_pinned: 0,
+      version: 1,
+      sync_seq: 7,
+      created_at: 1,
+      updated_at: 300,
+      deleted_at: 300,
+    });
+
+    const listRes = await rpc(app, env, { jsonrpc: '2.0', id: 10, method: 'prompts/list' });
+    expect(listRes.status).toBe(200);
+    const listJson = (await listRes.json()) as {
+      result: {
+        prompts: Array<{
+          name: string;
+          title: string;
+          description: string;
+          arguments?: Array<{ name: string; required: boolean }>;
+        }>;
+      };
+    };
+    const promptNames = listJson.result.prompts.map((p) => p.name);
+    expect(promptNames).toEqual([
+      'skill/prd-writer',
+      'prompt/bug-triage',
+      'prompt/code-review-checklist',
+    ]);
+    expect(listJson.result.prompts[0].description).toBe('Draft concise PRDs with flowcharts');
+    expect(listJson.result.prompts[0].arguments?.map((a) => a.name)).toEqual([
+      'feature',
+      'audience',
+    ]);
+
+    // prompts/get resolves by slug and substitutes {{var}} placeholders
+    const getBySlug = await rpc(app, env, {
+      jsonrpc: '2.0',
+      id: 11,
+      method: 'prompts/get',
+      params: {
+        name: 'skill/prd-writer',
+        arguments: { feature: 'Osmium Graph', audience: 'power users' },
+      },
+    });
+    const slugJson = (await getBySlug.json()) as {
+      result: {
+        description: string;
+        messages: Array<{ role: string; content: { type: string; text: string } }>;
+      };
+    };
+    expect(slugJson.result.description).toBe('Draft concise PRDs with flowcharts');
+    expect(slugJson.result.messages[0].role).toBe('user');
+    expect(slugJson.result.messages[0].content.text).toBe(
+      '# PRD Writer SKILL\n\nWrite a PRD for Osmium Graph targeting power users.',
+    );
+
+    // prompts/get also resolves by note ID and note title
+    const getById = await rpc(app, env, {
+      jsonrpc: '2.0',
+      id: 12,
+      method: 'prompts/get',
+      params: { name: 'n-prompt-1', arguments: { error_msg: '403', module: 'oauth' } },
+    });
+    const idJson = (await getById.json()) as {
+      result: { messages: Array<{ content: { text: string } }> };
+    };
+    expect(idJson.result.messages[0].content.text).toContain('Investigate 403 inside oauth.');
+
+    const getByTitle = await rpc(app, env, {
+      jsonrpc: '2.0',
+      id: 13,
+      method: 'prompts/get',
+      params: { name: 'Code Review Checklist', arguments: { repo: 'mynotes' } },
+    });
+    const titleJson = (await getByTitle.json()) as {
+      result: { messages: Array<{ content: { text: string } }> };
+    };
+    expect(titleJson.result.messages[0].content.text).toContain(
+      'Review mynotes for security issues.',
+    );
+
+    // Unknown prompt returns clean error
+    const missing = await rpc(app, env, {
+      jsonrpc: '2.0',
+      id: 14,
+      method: 'prompts/get',
+      params: { name: 'skill/does-not-exist' },
+    });
+    const missingJson = (await missing.json()) as { error: { message: string } };
+    expect(missingJson.error.message).toBe('Prompt not found: skill/does-not-exist');
+
+    // Scope enforcement: write-only token must be rejected with -32003
+    const { Hono } = await import('hono');
+    const { handleMcpRequest } = await import('../worker/mcp/server');
+    const writeOnlyApp = new Hono<{
+      Bindings: Env;
+      Variables: { userEmail: string; mcpScopes?: string[] };
+    }>();
+    writeOnlyApp.use('/mcp', async (c, next) => {
+      c.set('userEmail', 'owner@example.com');
+      c.set('mcpScopes', ['notes:write']);
+      await next();
+    });
+    writeOnlyApp.all('/mcp', handleMcpRequest);
+
+    for (const req of [
+      { jsonrpc: '2.0', id: 20, method: 'prompts/list' },
+      { jsonrpc: '2.0', id: 21, method: 'prompts/get', params: { name: 'skill/prd-writer' } },
+    ]) {
+      const denied = await writeOnlyApp.request(
+        '/mcp',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(req),
+        },
+        env,
+      );
+      const deniedJson = (await denied.json()) as { error: { code: number; message: string } };
+      expect(deniedJson.error.code).toBe(-32003);
+      expect(deniedJson.error.message).toBe('Insufficient scope: notes:read required');
+    }
   });
 });

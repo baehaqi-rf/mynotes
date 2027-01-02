@@ -1,5 +1,12 @@
 import type { Context } from 'hono';
 import {
+  applyTemplateVariables,
+  buildPromptSlug,
+  extractTemplateVariables,
+  getFrontmatterProperty,
+  splitFrontmatter,
+} from '../../shared/frontmatter';
+import {
   buildNoteExcerpt,
   classifyParaCategory,
   formatWibDate,
@@ -1808,6 +1815,148 @@ async function readMcpResource(env: Env, uri: string) {
   throw new McpUserError(`Unknown resource URI: ${uri}`);
 }
 
+interface ResolvedMcpPrompt {
+  name: string;
+  title: string;
+  description: string;
+  kind: 'skill' | 'prompt';
+  note: RawNoteRow;
+  body: string;
+  arguments: Array<{ name: string; description: string; required: boolean }>;
+}
+
+const PROMPT_FOLDER_REGEX = /\b(?:ai\s*)?(?:skills?|prompts?)\b/i;
+
+function buildFolderPathLookup(folders: RawFolderRow[]): Map<string, string> {
+  const byId = new Map(folders.map((f) => [f.id, f]));
+  const cache = new Map<string, string>();
+  const resolve = (id: string, seen = new Set<string>()): string => {
+    if (cache.has(id)) return cache.get(id)!;
+    const f = byId.get(id);
+    if (!f || seen.has(id)) return '';
+    seen.add(id);
+    const parent = f.parent_id ? resolve(f.parent_id, seen) : '';
+    const full = parent ? `${parent} / ${f.name}` : f.name;
+    cache.set(id, full);
+    return full;
+  };
+  for (const id of byId.keys()) resolve(id);
+  return cache;
+}
+
+async function loadPromptCandidates(env: Env): Promise<ResolvedMcpPrompt[]> {
+  const [foldersRes, notesRes] = await env.DB.batch([
+    env.DB.prepare(
+      'SELECT id, name, parent_id, sort_order, sync_seq, created_at, updated_at, deleted_at FROM folders WHERE deleted_at IS NULL',
+    ),
+    env.DB.prepare(
+      `SELECT id, folder_id, title, content_md, tags, is_pinned, version, updated_at, created_at, deleted_at
+       FROM notes
+       WHERE deleted_at IS NULL
+       ORDER BY is_pinned DESC, updated_at DESC
+       LIMIT 200`,
+    ),
+  ]);
+
+  const folders = (foldersRes.results ?? []) as unknown as RawFolderRow[];
+  const notes = (notesRes.results ?? []) as unknown as RawNoteRow[];
+  const folderPaths = buildFolderPathLookup(folders);
+
+  const usedNames = new Set<string>();
+  const out: ResolvedMcpPrompt[] = [];
+
+  for (const note of notes) {
+    const tags = parseTags(note.tags).map((t) => t.toLowerCase());
+    const folderPath = note.folder_id ? folderPaths.get(note.folder_id) ?? '' : '';
+    const hasSkillTag = tags.includes('skill') || tags.includes('skills');
+    const hasPromptTag = tags.includes('prompt') || tags.includes('prompts');
+    const inSkillFolder = /\bskills?\b/i.test(folderPath);
+    const inPromptFolder = PROMPT_FOLDER_REGEX.test(folderPath);
+
+    if (!hasSkillTag && !hasPromptTag && !inPromptFolder) {
+      continue;
+    }
+
+    const kind: 'skill' | 'prompt' = hasSkillTag || (inSkillFolder && !hasPromptTag) ? 'skill' : 'prompt';
+    const { body, properties } = splitFrontmatter(note.content_md || '');
+    const fmName = getFrontmatterProperty(properties, 'name')?.value.trim();
+    const fmDesc = getFrontmatterProperty(properties, 'description')?.value.trim();
+
+    let slug = buildPromptSlug(kind, fmName || note.title || 'note');
+    if (usedNames.has(slug)) {
+      slug = `${slug}-${note.id.slice(0, 6)}`;
+    }
+    usedNames.add(slug);
+
+    const vars = extractTemplateVariables(body);
+    const description =
+      fmDesc ||
+      buildNoteExcerpt(body || note.content_md || '', 140) ||
+      `${kind === 'skill' ? 'AI Skill' : 'Prompt template'} from Osmium (${note.title})`;
+
+    out.push({
+      name: slug,
+      title: note.title || fmName || slug,
+      description,
+      kind,
+      note,
+      body,
+      arguments: vars.map((v) => ({
+        name: v,
+        description: `Value for {{${v}}}`,
+        required: false,
+      })),
+    });
+
+    if (out.length >= 100) break;
+  }
+
+  return out;
+}
+
+async function listMcpPrompts(env: Env) {
+  const candidates = await loadPromptCandidates(env);
+  return candidates.map((p) => ({
+    name: p.name,
+    title: p.title,
+    description: p.description,
+    ...(p.arguments.length > 0 ? { arguments: p.arguments } : {}),
+  }));
+}
+
+async function getMcpPrompt(env: Env, name: string, args: Record<string, unknown>) {
+  const target = name.trim();
+  if (!target) {
+    throw new McpUserError('Invalid params: prompt name is required');
+  }
+  const candidates = await loadPromptCandidates(env);
+  const lower = target.toLowerCase();
+  const matched =
+    candidates.find((p) => p.name.toLowerCase() === lower) ??
+    candidates.find((p) => p.note.id === target) ??
+    candidates.find((p) => p.title.toLowerCase() === lower);
+
+  if (!matched) {
+    throw new McpUserError(`Prompt not found: ${target}`);
+  }
+
+  const rawText = matched.body || matched.note.content_md || '';
+  const rendered = applyTemplateVariables(rawText, args);
+
+  return {
+    description: matched.description,
+    messages: [
+      {
+        role: 'user',
+        content: {
+          type: 'text',
+          text: `# ${matched.title}\n\n${rendered}`.trim(),
+        },
+      },
+    ],
+  };
+}
+
 async function handleJsonRpcMessage(
   env: Env,
   req: JsonRpcRequest,
@@ -1855,6 +2004,7 @@ async function handleJsonRpcMessage(
             capabilities: {
               tools: { listChanged: false },
               resources: { subscribe: false, listChanged: false },
+              prompts: { listChanged: false },
             },
             serverInfo: {
               name: 'mynotes-mcp',
@@ -1937,8 +2087,34 @@ async function handleJsonRpcMessage(
         return { jsonrpc: '2.0', id, result: readRes };
       }
 
-      case 'prompts/list':
-        return { jsonrpc: '2.0', id, result: { prompts: [] } };
+      case 'prompts/list': {
+        if (Array.isArray(mcpScopes) && !mcpScopes.includes('notes:read')) {
+          return {
+            jsonrpc: '2.0',
+            id,
+            error: { code: -32003, message: 'Insufficient scope: notes:read required' },
+          };
+        }
+        const prompts = await listMcpPrompts(env);
+        return { jsonrpc: '2.0', id, result: { prompts } };
+      }
+
+      case 'prompts/get': {
+        if (Array.isArray(mcpScopes) && !mcpScopes.includes('notes:read')) {
+          return {
+            jsonrpc: '2.0',
+            id,
+            error: { code: -32003, message: 'Insufficient scope: notes:read required' },
+          };
+        }
+        const promptName = typeof params.name === 'string' ? params.name : '';
+        const promptArgs =
+          params.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments)
+            ? (params.arguments as Record<string, unknown>)
+            : {};
+        const prompt = await getMcpPrompt(env, promptName, promptArgs);
+        return { jsonrpc: '2.0', id, result: prompt };
+      }
 
       default:
         if (isNotification) return null;
