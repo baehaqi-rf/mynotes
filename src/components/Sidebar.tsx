@@ -652,10 +652,10 @@ export function Sidebar({
                       : { kind: 'folder', id: folder.id, rect },
                   );
                 }}
-                className={`ml-0.5 shrink-0 rounded-md p-1 transition-colors ${
+                className={`ml-0.5 shrink-0 rounded-md p-1 transition-all ${
                   actionMenu?.kind === 'folder' && actionMenu.id === folder.id
-                    ? 'bg-[var(--surface-base)] text-[var(--text-primary)]'
-                    : 'text-[var(--text-muted)] hover:bg-[var(--surface-base)] hover:text-[var(--text-primary)]'
+                    ? 'bg-[var(--surface-base)] text-[var(--text-primary)] opacity-100'
+                    : 'text-[var(--text-muted)] opacity-100 hover:bg-[var(--surface-base)] hover:text-[var(--text-primary)] [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover:opacity-100 [@media(hover:hover)]:focus-visible:opacity-100'
                 }`}
               >
                 <MoreVertical className="h-3.5 w-3.5" />
@@ -1413,12 +1413,12 @@ export function Sidebar({
                                   : { kind: 'note', id: note.id, source: 'list', rect },
                               );
                             }}
-                            className={`mt-1.5 mr-1 shrink-0 rounded-md p-1 transition-colors ${
+                            className={`mt-1.5 mr-1 shrink-0 rounded-md p-1 transition-all ${
                               actionMenu?.kind === 'note' &&
                               actionMenu.id === note.id &&
                               actionMenu.source !== 'tree'
-                                ? 'bg-[var(--surface-base)] text-[var(--text-primary)]'
-                                : 'text-[var(--text-muted)] hover:bg-[var(--surface-base)] hover:text-[var(--text-primary)]'
+                                ? 'bg-[var(--surface-base)] text-[var(--text-primary)] opacity-100'
+                                : 'text-[var(--text-muted)] opacity-100 hover:bg-[var(--surface-base)] hover:text-[var(--text-primary)] [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover:opacity-100 [@media(hover:hover)]:focus-visible:opacity-100'
                             }`}
                           >
                             <MoreVertical className="h-3.5 w-3.5" />
