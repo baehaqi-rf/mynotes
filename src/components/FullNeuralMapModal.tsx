@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useId, useRef, useState } from 'react';
-import { GitFork, Search, X } from 'lucide-react';
+import { Brain, Search, X } from 'lucide-react';
 import type { KnowledgeGraphResponse } from '@shared/types';
 import { NeuronGraph } from '@/components/NeuronGraph';
 import { GraphSettingsPanel } from '@/components/GraphSettingsPanel';
@@ -153,7 +153,7 @@ export function FullNeuralMapModal({
           {/* Minimal Single-Row Obsidian Second Brain Header */}
           <div className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--surface-sidebar)] px-3">
             <div className="flex min-w-0 items-center gap-2">
-              <GitFork className="h-3.5 w-3.5 shrink-0 text-[#8b5cf6]" />
+              <Brain className="h-3.5 w-3.5 shrink-0 text-[#8b5cf6]" />
               <h2
                 id={headingId}
                 className="truncate text-xs font-semibold tracking-tight text-[var(--text-primary)]"
@@ -161,7 +161,8 @@ export function FullNeuralMapModal({
                 Second Brain
               </h2>
               <span className="truncate text-[11px] text-[var(--text-muted)]">
-                · {graph.stats.total_notes} notes · {graph.stats.total_links} links
+                · {graph.stats.total_notes} {graph.stats.total_notes === 1 ? 'note' : 'notes'} ·{' '}
+                {graph.stats.total_links} {graph.stats.total_links === 1 ? 'link' : 'links'}
               </span>
             </div>
 

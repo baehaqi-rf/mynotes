@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Brain,
   CalendarDays,
   ChevronDown,
   ChevronRight,
@@ -8,7 +9,6 @@ import {
   Folder,
   FolderOpen,
   FolderPlus,
-  GitFork,
   GripVertical,
   Monitor,
   Moon,
@@ -839,7 +839,7 @@ export function Sidebar({
             title="Open Second Brain (Ctrl+Shift+G)"
             className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-base)] px-2 py-1.5 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:border-[#8b5cf6]/45 hover:bg-[#8b5cf6]/10 hover:text-[#7c3aed] dark:hover:text-[#a882ff]"
           >
-            <GitFork className="h-3.5 w-3.5 text-[#8b5cf6]" />
+            <Brain className="h-3.5 w-3.5 text-[#8b5cf6]" />
             <span>Second Brain</span>
           </button>
         </div>

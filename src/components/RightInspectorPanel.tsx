@@ -2,12 +2,12 @@ import { useCallback, useEffect, useId, useMemo, useState } from 'react';
 import {
   AlertCircle,
   ArrowUpRight,
+  Brain,
   ChevronRight,
   ChevronsDownUp,
   ChevronsUpDown,
   FilePlus2,
   FileText,
-  GitFork,
   Link2,
   ListTree,
   Maximize2,
@@ -365,7 +365,7 @@ export function RightInspectorPanel({
                 : 'text-[var(--text-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]'
             }`}
           >
-            <GitFork className="h-3.5 w-3.5" />
+            <Brain className="h-3.5 w-3.5" />
           </button>
 
           <button
@@ -478,7 +478,7 @@ export function RightInspectorPanel({
                 />
               ) : (
                 <div className="flex h-full flex-col items-center justify-center px-6 text-center">
-                  <GitFork className="mb-2 h-5 w-5 text-[var(--text-muted)] opacity-60" />
+                  <Brain className="mb-2 h-5 w-5 text-[var(--text-muted)] opacity-60" />
                   <p className="text-xs text-[var(--text-secondary)]">
                     Select a note to view its local graph
                   </p>
