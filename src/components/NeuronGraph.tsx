@@ -1178,7 +1178,7 @@ export function NeuronGraph({
                 <Search className="h-3.5 w-3.5" />
               </button>
             )}
-            {mode === 'local' && onExpandFull && (
+            {onExpandFull && (
               <button
                 type="button"
                 onClick={onExpandFull}
@@ -1301,7 +1301,7 @@ export function NeuronGraph({
                 : `${hoveredNode.link_count} link`}
           </span>
         </div>
-      ) : !selectedMobileNode && mode === 'full' && visibleNodes.length > 0 ? (
+      ) : !selectedMobileNode && mode === 'full' && !onExpandFull && visibleNodes.length > 0 ? (
         <div
           className={`pointer-events-none absolute bottom-2.5 left-2.5 z-10 flex items-center gap-2 rounded-md border px-2 py-1 text-[10.5px] backdrop-blur-sm ${
             isDark

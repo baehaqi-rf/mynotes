@@ -22,6 +22,7 @@ import { NeuronGraph } from '@/components/NeuronGraph';
 import { GraphSettingsPanel } from '@/components/GraphSettingsPanel';
 import {
   buildOutlineTree,
+  DEFAULT_GLOBAL_GRAPH_SETTINGS,
   DEFAULT_LOCAL_GRAPH_SETTINGS,
   loadObsidianGraphSettings,
   saveObsidianGraphSettings,
@@ -35,6 +36,7 @@ export type NoteLinksStatus = 'loading' | 'ready' | 'offline' | 'error';
 interface RightInspectorPanelProps {
   open: boolean;
   activeNote: LocalNote | null;
+  graphMode?: 'local' | 'full';
   graph: KnowledgeGraphResponse;
   noteLinks: NoteLinksResponse | null;
   noteLinksStatus?: NoteLinksStatus;
@@ -150,6 +152,7 @@ function OutlineNodeRow({
 export function RightInspectorPanel({
   open,
   activeNote,
+  graphMode = 'local',
   graph,
   noteLinks,
   noteLinksStatus = 'ready',
@@ -160,9 +163,13 @@ export function RightInspectorPanel({
   onJumpToHeading,
   onOpenFullNeuralMap,
 }: RightInspectorPanelProps) {
+  const isFullGraphMode = graphMode === 'full' || !activeNote;
   const [tab, setTab] = useState<InspectorTab>('graph');
   const [localSettings, setLocalSettings] = useState<ObsidianGraphSettings>(() =>
     loadObsidianGraphSettings('local'),
+  );
+  const [globalSettings, setGlobalSettings] = useState<ObsidianGraphSettings>(() =>
+    loadObsidianGraphSettings('full'),
   );
   const [localSettingsOpen, setLocalSettingsOpen] = useState(false);
   const [backlinksSearchOpen, setBacklinksSearchOpen] = useState(false);
@@ -179,6 +186,12 @@ export function RightInspectorPanel({
     setCollapsedHeadings(new Set());
   }, [activeNote?.id]);
 
+  useEffect(() => {
+    if (isFullGraphMode && tab !== 'graph') {
+      setTab('graph');
+    }
+  }, [isFullGraphMode, tab]);
+
   const updateLocalSettings = useCallback((patch: Partial<ObsidianGraphSettings>) => {
     setLocalSettings((prev) => {
       const next = { ...prev, ...patch };
@@ -191,6 +204,20 @@ export function RightInspectorPanel({
     const next = { ...DEFAULT_LOCAL_GRAPH_SETTINGS };
     setLocalSettings(next);
     saveObsidianGraphSettings('local', next);
+  }, []);
+
+  const updateGlobalSettings = useCallback((patch: Partial<ObsidianGraphSettings>) => {
+    setGlobalSettings((prev) => {
+      const next = { ...prev, ...patch };
+      saveObsidianGraphSettings('full', next);
+      return next;
+    });
+  }, []);
+
+  const resetGlobalSettings = useCallback(() => {
+    const next = { ...DEFAULT_GLOBAL_GRAPH_SETTINGS };
+    setGlobalSettings(next);
+    saveObsidianGraphSettings('full', next);
   }, []);
 
   const headings = useMemo(
@@ -343,6 +370,12 @@ export function RightInspectorPanel({
     >
       {/* Obsidian-Style Compact Icon Tab Strip */}
       <div className="flex h-10 shrink-0 items-center justify-between border-b border-[var(--border-subtle)] px-1.5">
+        {isFullGraphMode ? (
+          <div className="flex items-center gap-1.5 px-1.5 text-xs font-semibold text-[var(--text-primary)]">
+            <Brain className="h-3.5 w-3.5 text-[#8b5cf6]" />
+            <span>Global graph</span>
+          </div>
+        ) : (
         <div
           role="tablist"
           aria-label="Right sidebar panels"
@@ -431,6 +464,7 @@ export function RightInspectorPanel({
             <ListTree className="h-3.5 w-3.5" />
           </button>
         </div>
+        )}
 
         <button
           type="button"
@@ -446,16 +480,41 @@ export function RightInspectorPanel({
       {/* Tab Content */}
       <div
         id={`${tabsIdPrefix}-panel-${tab}`}
-        role="tabpanel"
-        aria-labelledby={`${tabsIdPrefix}-tab-${tab}`}
+        role={isFullGraphMode ? 'region' : 'tabpanel'}
+        aria-label={isFullGraphMode ? 'Global Second Brain graph' : undefined}
+        aria-labelledby={isFullGraphMode ? undefined : `${tabsIdPrefix}-tab-${tab}`}
         className="flex min-h-0 flex-1 flex-col overflow-hidden"
       >
-        {/* 1. LOCAL GRAPH TAB (Edge-to-Edge Obsidian Local Graph) */}
-        {tab === 'graph' && (
+        {/* 1. GRAPH TAB (Global Graph on Home, Local Graph when editing a note) */}
+        {(tab === 'graph' || isFullGraphMode) && (
           <div className="flex min-h-0 flex-1 flex-col">
             <div className="relative min-h-0 flex-1">
-              {activeNote ? (
+              {isFullGraphMode ? (
                 <NeuronGraph
+                  key="full"
+                  nodes={graph.nodes}
+                  edges={graph.edges}
+                  activeNoteId={null}
+                  mode="full"
+                  settings={globalSettings}
+                  settingsOpen={localSettingsOpen}
+                  onToggleSettings={() => setLocalSettingsOpen((v) => !v)}
+                  settingsPanel={
+                    <GraphSettingsPanel
+                      mode="full"
+                      settings={globalSettings}
+                      onChange={updateGlobalSettings}
+                      onReset={resetGlobalSettings}
+                      onClose={() => setLocalSettingsOpen(false)}
+                    />
+                  }
+                  onSelectNote={onSelectNote}
+                  onCreateGhostNote={onCreateGhostNote}
+                  onExpandFull={onOpenFullNeuralMap}
+                />
+              ) : (
+                <NeuronGraph
+                  key="local"
                   nodes={graph.nodes}
                   edges={graph.edges}
                   activeNoteId={activeNote.id}
@@ -476,30 +535,15 @@ export function RightInspectorPanel({
                   onCreateGhostNote={onCreateGhostNote}
                   onExpandFull={onOpenFullNeuralMap}
                 />
-              ) : (
-                <div className="flex h-full flex-col items-center justify-center px-6 text-center">
-                  <Brain className="mb-2 h-5 w-5 text-[var(--text-muted)] opacity-60" />
-                  <p className="text-xs text-[var(--text-secondary)]">
-                    Select a note to view its local graph
-                  </p>
-                  <button
-                    type="button"
-                    onClick={onOpenFullNeuralMap}
-                    className="mt-3 inline-flex items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--surface-elevated)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--surface-hover)]"
-                  >
-                    <Maximize2 className="h-3 w-3" />
-                    Open Second Brain
-                  </button>
-                </div>
               )}
             </div>
 
             {/* Minimal Obsidian Footer Strip */}
             <div className="flex h-9 shrink-0 items-center justify-between gap-2 border-t border-[var(--border-subtle)] bg-[var(--surface-sidebar)] px-3 text-[11px] text-[var(--text-muted)]">
               <span className="truncate">
-                {activeNote
+                {!isFullGraphMode && activeNote
                   ? `${neighborCount} link${neighborCount === 1 ? '' : 's'} · depth ${localSettings.depth}`
-                  : `${graph.stats.total_notes} notes · ${graph.stats.total_links} links`}
+                  : `${graph.stats.total_notes} note${graph.stats.total_notes === 1 ? '' : 's'} · ${graph.stats.total_links} link${graph.stats.total_links === 1 ? '' : 's'}`}
               </span>
               <button
                 type="button"
