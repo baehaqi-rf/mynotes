@@ -101,6 +101,7 @@ export function App() {
   const wasOfflineRef = useRef(syncState.status === 'offline');
   const [filter, setFilter] = useState<SidebarFilter>({ kind: 'all' });
   const [activeNoteId, setActiveNoteId] = useState<string | null>(null);
+  const [optimisticNote, setOptimisticNote] = useState<LocalNote | null>(null);
   const [homeOpen, setHomeOpen] = useState(false);
   const [contentLoadFailedId, setContentLoadFailedId] = useState<string | null>(null);
   const [rawMode, setRawMode] = useState(false);
@@ -175,24 +176,37 @@ export function App() {
   }, []);
 
   const hasActiveNotes = useMemo(() => notes.some((n) => n.deleted_at === null), [notes]);
-  const activeNote = notes.find((n) => n.id === activeNoteId) ?? null;
+  const activeNote =
+    notes.find((n) => n.id === activeNoteId) ??
+    (optimisticNote && optimisticNote.id === activeNoteId ? optimisticNote : null);
   const isResolvingWorkspace =
     !isNotesQueryReady ||
     (!hasActiveNotes && !syncState.hydrated && syncState.status !== 'session_expired') ||
     (!activeNote && hasActiveNotes);
 
-  // Auto-select most recent active note once hydrated
+  // Clear optimistic fallback once Dexie useLiveQuery emits the persisted note
   useEffect(() => {
-    if (activeNoteId && notes.some((n) => n.id === activeNoteId)) {
+    if (optimisticNote && notes.some((n) => n.id === optimisticNote.id)) {
+      setOptimisticNote(null);
+    }
+  }, [notes, optimisticNote]);
+
+  // Auto-select most recent active note once hydrated (never override a newly created optimistic note)
+  useEffect(() => {
+    if (
+      activeNoteId &&
+      (notes.some((n) => n.id === activeNoteId) || optimisticNote?.id === activeNoteId)
+    ) {
       return;
     }
+    if (!isNotesQueryReady) return;
     const firstActive = notes
       .filter((n) => n.deleted_at === null)
       .sort((a, b) => (a.is_pinned === b.is_pinned ? b.updated_at - a.updated_at : a.is_pinned ? -1 : 1))[0];
     if (firstActive) {
       setActiveNoteId(firstActive.id);
     }
-  }, [notes, activeNoteId]);
+  }, [notes, activeNoteId, isNotesQueryReady, optimisticNote?.id]);
 
   const loadActiveNoteContent = useCallback(async (noteId: string) => {
     setContentLoadFailedId((prev) => (prev === noteId ? null : prev));
@@ -232,10 +246,20 @@ export function App() {
     }
   }, []);
 
+  const openCreatedNote = useCallback((note: LocalNote) => {
+    setOptimisticNote(note);
+    setHomeOpen(false);
+    setActiveNoteId(note.id);
+    if (typeof window !== 'undefined' && window.innerWidth < 768) {
+      setSidebarOpen(false);
+    }
+  }, []);
+
   // Flush pending edits cleanly before switching away from a note
   const handleSelectNote = useCallback(
     (noteId: string) => {
       setHomeOpen(false);
+      setOptimisticNote((prev) => (prev && prev.id !== noteId ? null : prev));
       if (noteId !== activeNoteId) {
         void syncEngine.flushOutbox();
         syncEngine.pullIfStale();
@@ -287,6 +311,7 @@ export function App() {
 
       if (candidates.length > 0 && !candidates.some((n) => n.id === activeNoteId)) {
         void syncEngine.flushOutbox();
+        setOptimisticNote(null);
         setActiveNoteId(candidates[0].id);
       }
     },
@@ -318,18 +343,14 @@ export function App() {
       if (filter.kind === 'trash') {
         setFilter({ kind: 'all' });
       }
-      setHomeOpen(false);
-      setActiveNoteId(id);
-      if (typeof window !== 'undefined' && window.innerWidth < 768) {
-        setSidebarOpen(false);
-      }
+      openCreatedNote(newNote);
     },
-    [filter],
+    [filter, openCreatedNote],
   );
 
   const handleImportMarkdownFiles = useCallback(
     async (files: File[], targetFolderId?: string | null) => {
-      let lastImportedId: string | null = null;
+      let lastImportedNote: LocalNote | null = null;
       for (const file of files) {
         const rawText = await file.text();
         const { rawBlock, body, properties } = splitFrontmatter(rawText);
@@ -364,16 +385,15 @@ export function App() {
           is_content_loaded: true,
         };
         await syncEngine.saveNoteLocal(note, 'create');
-        lastImportedId = id;
+        lastImportedNote = note;
       }
 
-      if (lastImportedId) {
-        setHomeOpen(false);
-        setActiveNoteId(lastImportedId);
+      if (lastImportedNote) {
+        openCreatedNote(lastImportedNote);
         showToast(`Imported ${files.length} Markdown file(s)`);
       }
     },
-    [filter, showToast],
+    [filter, openCreatedNote, showToast],
   );
 
   const handleCreateFolder = useCallback(
@@ -494,6 +514,7 @@ export function App() {
   const handleDeleteNote = useCallback(
     async (noteId: string, hard = false) => {
       await syncEngine.deleteNoteLocal(noteId, hard);
+      setOptimisticNote((prev) => (prev?.id === noteId ? null : prev));
       if (activeNoteId === noteId) {
         setActiveNoteId(null);
       }
@@ -692,11 +713,11 @@ export function App() {
       if (filter.kind === 'trash') {
         setFilter({ kind: 'all' });
       }
-      setActiveNoteId(id);
+      openCreatedNote(newNote);
       showToast(`Catatan baru dibuat: ${cleanTitle}`);
       return id;
     },
-    [activeNote?.folder_id, filter.kind, showToast],
+    [activeNote?.folder_id, filter.kind, openCreatedNote, showToast],
   );
 
   const handleOpenWikiLink = useCallback(
@@ -792,13 +813,13 @@ export function App() {
             await db.folders.put(res.folder);
           }
           await syncEngine.pullDelta();
-          await db.notes.put({
+          const loadedDailyNote: LocalNote = {
             ...res.note,
             is_content_loaded: true,
-          });
+          };
+          await db.notes.put(loadedDailyNote);
           if (filter.kind === 'trash') setFilter({ kind: 'all' });
-          setHomeOpen(false);
-          setActiveNoteId(res.note.id);
+          openCreatedNote(loadedDailyNote);
           showToast(
             res.created ? `Daily Note ${res.date} dibuat` : `Membuka Daily Note ${res.date}`,
           );
@@ -850,13 +871,12 @@ export function App() {
       };
       await syncEngine.saveNoteLocal(dailyNote, 'create');
       if (filter.kind === 'trash') setFilter({ kind: 'all' });
-      setHomeOpen(false);
-      setActiveNoteId(id);
+      openCreatedNote(dailyNote);
       showToast(`Daily Note ${todayWib} dibuat (offline)`);
     } finally {
       dailyNoteOpeningRef.current = false;
     }
-  }, [filter.kind, folders, handleSelectNote, notes, refreshServerGraph, showToast, syncState.status]);
+  }, [filter.kind, folders, handleSelectNote, notes, openCreatedNote, refreshServerGraph, showToast, syncState.status]);
 
   const handleSetupParaFolders = useCallback(async () => {
     if (paraScaffoldingRef.current) return;
@@ -1055,33 +1075,27 @@ export function App() {
             'Help me complete {{task}} with context {{context}} clearly and concisely.',
           ].join('\n');
 
-      await syncEngine.saveNoteLocal(
-        {
-          id,
-          folder_id: matchingFolder?.id ?? null,
-          title,
-          content_json: '{}',
-          content_md: contentMd,
-          tags: [kind],
-          is_pinned: false,
-          version: 1,
-          sync_seq: 0,
-          created_at: now,
-          updated_at: now,
-          deleted_at: null,
-          is_content_loaded: true,
-        },
-        'create',
-      );
+      const templateNote: LocalNote = {
+        id,
+        folder_id: matchingFolder?.id ?? null,
+        title,
+        content_json: '{}',
+        content_md: contentMd,
+        tags: [kind],
+        is_pinned: false,
+        version: 1,
+        sync_seq: 0,
+        created_at: now,
+        updated_at: now,
+        deleted_at: null,
+        is_content_loaded: true,
+      };
+      await syncEngine.saveNoteLocal(templateNote, 'create');
       setFilter({ kind: 'all' });
-      setHomeOpen(false);
-      setActiveNoteId(id);
-      if (typeof window !== 'undefined' && window.innerWidth < 768) {
-        setSidebarOpen(false);
-      }
+      openCreatedNote(templateNote);
       showToast(isSkill ? 'AI Skill template created' : 'Prompt template created');
     },
-    [folders, showToast],
+    [folders, openCreatedNote, showToast],
   );
 
   const handleOpenFolderFilter = useCallback(
@@ -1629,7 +1643,12 @@ export function App() {
             onResolve={async (choice) => {
               const targetId = await syncEngine.resolveConflict(choice);
               if (targetId) {
-                setActiveNoteId(targetId);
+                const resolvedNote = await db.notes.get(targetId);
+                if (resolvedNote) {
+                  openCreatedNote(resolvedNote);
+                } else {
+                  setActiveNoteId(targetId);
+                }
                 showToast(
                   choice === 'cloud'
                     ? 'Applied cloud version'
