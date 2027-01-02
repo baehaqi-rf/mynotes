@@ -784,8 +784,8 @@ export function Sidebar({
         <button
           type="button"
           onClick={onOpenHome}
-          title="Buka Halaman Utama Osmium"
-          aria-label="Buka Halaman Utama Osmium"
+          title="Open Osmium Home"
+          aria-label="Open Osmium Home"
           aria-current={homeOpen ? 'page' : undefined}
           className={`flex min-w-0 items-center gap-2.5 rounded-xl px-1.5 py-1 text-left transition-colors ${
             homeOpen

@@ -948,7 +948,7 @@ export function App() {
           await db.notes.put(targetNote);
         } catch (err) {
           if (navigator.onLine && !(err instanceof TypeError)) {
-            showToast(err instanceof Error ? err.message : 'Gagal menyimpan ke Daily Note');
+            showToast(err instanceof Error ? err.message : 'Failed to save to Daily Note');
             return false;
           }
         }
@@ -995,7 +995,7 @@ export function App() {
           },
           'create',
         );
-        showToast(`Ditambahkan ke Daily Note ${todayWib}`);
+        showToast(`Added to Daily Note ${todayWib}`);
         void syncEngine.flushOutbox();
         void refreshServerGraph();
         return true;
@@ -1011,7 +1011,7 @@ export function App() {
         content_md: nextMd,
         content_json: '{}',
       });
-      showToast(`Ditambahkan ke Daily Note ${todayWib}`);
+      showToast(`Added to Daily Note ${todayWib}`);
       void syncEngine.flushOutbox();
       void refreshServerGraph();
       return true;
@@ -1034,25 +1034,25 @@ export function App() {
         ? [
             '---',
             'name: new-ai-skill',
-            'description: Panduan ringkas agar AI dapat menjalankan workflow ini.',
+            'description: Concise workflow guide so AI agents can run this skill.',
             'tags: [skill]',
             '---',
             '',
-            '# Tujuan',
-            'Jelaskan peran, aturan, dan output yang diharapkan untuk {{topik}}.',
+            '# Goal',
+            'Describe the role, rules, and expected output for {{topic}}.',
             '',
-            '## Langkah Kerja',
-            '1. Analisis konteks catatan terkait via `[[Wikilinks]]`.',
-            '2. Susun hasil akhir secara ringkas dan terstruktur.',
+            '## Steps',
+            '1. Review related notes via `[[Wikilinks]]`.',
+            '2. Produce a clear, structured final output.',
           ].join('\n')
         : [
             '---',
             'name: new-prompt',
-            'description: Template prompt siap pakai via MCP prompts/get.',
+            'description: Reusable prompt template exposed via MCP prompts/get.',
             'tags: [prompt]',
             '---',
             '',
-            'Bantu saya mengerjakan {{tugas}} dengan konteks {{konteks}} secara ringkas dan jelas.',
+            'Help me complete {{task}} with context {{context}} clearly and concisely.',
           ].join('\n');
 
       await syncEngine.saveNoteLocal(
@@ -1079,7 +1079,7 @@ export function App() {
       if (typeof window !== 'undefined' && window.innerWidth < 768) {
         setSidebarOpen(false);
       }
-      showToast(isSkill ? 'Template AI Skill dibuat' : 'Template Prompt dibuat');
+      showToast(isSkill ? 'AI Skill template created' : 'Prompt template created');
     },
     [folders, showToast],
   );
@@ -1304,10 +1304,10 @@ export function App() {
                 }}
                 title={
                   homeOpen && activeNote
-                    ? 'Kembali ke catatan aktif'
-                    : 'Halaman Utama Osmium'
+                    ? 'Back to active note'
+                    : 'Osmium Home'
                 }
-                aria-label="Halaman Utama Osmium"
+                aria-label="Osmium Home"
                 aria-pressed={homeOpen}
                 className={`shrink-0 rounded-lg p-1.5 transition-colors ${
                   homeOpen

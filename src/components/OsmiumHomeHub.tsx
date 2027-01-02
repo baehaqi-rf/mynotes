@@ -17,9 +17,9 @@ import {
   Unlink,
 } from 'lucide-react';
 import {
-  splitFrontmatter,
-  getFrontmatterProperty,
   extractTemplateVariables,
+  getFrontmatterProperty,
+  splitFrontmatter,
 } from '@shared/frontmatter';
 import type { KnowledgeGraphResponse } from '@shared/types';
 import {
@@ -59,16 +59,15 @@ function getWibGreeting(): { greeting: string; dateLabel: string } {
   }).formatToParts(now);
   const hour = Number(hourParts.find((p) => p.type === 'hour')?.value ?? '12');
 
-  let greeting = 'Selamat Malam';
-  if (hour >= 4 && hour < 11) greeting = 'Selamat Pagi';
-  else if (hour >= 11 && hour < 15) greeting = 'Selamat Siang';
-  else if (hour >= 15 && hour < 19) greeting = 'Selamat Sore';
+  let greeting = 'Good evening';
+  if (hour >= 4 && hour < 12) greeting = 'Good morning';
+  else if (hour >= 12 && hour < 17) greeting = 'Good afternoon';
 
-  const dateLabel = new Intl.DateTimeFormat('id-ID', {
+  const dateLabel = new Intl.DateTimeFormat('en-US', {
     timeZone: 'Asia/Jakarta',
     weekday: 'long',
+    month: 'short',
     day: 'numeric',
-    month: 'long',
     year: 'numeric',
   }).format(now);
 
@@ -78,15 +77,15 @@ function getWibGreeting(): { greeting: string; dateLabel: string } {
 function formatRelativeTime(timestamp: number): string {
   const diffMs = Math.max(0, Date.now() - timestamp);
   const mins = Math.floor(diffMs / 60_000);
-  if (mins < 1) return 'Baru saja';
-  if (mins < 60) return `${mins}m lalu`;
+  if (mins < 1) return 'Just now';
+  if (mins < 60) return `${mins}m ago`;
   const hours = Math.floor(mins / 60);
-  if (hours < 24) return `${hours}j lalu`;
+  if (hours < 24) return `${hours}h ago`;
   const days = Math.floor(hours / 24);
-  if (days < 7) return `${days}h lalu`;
-  return new Intl.DateTimeFormat('id-ID', {
-    day: 'numeric',
+  if (days < 7) return `${days}d ago`;
+  return new Intl.DateTimeFormat('en-US', {
     month: 'short',
+    day: 'numeric',
   }).format(new Date(timestamp));
 }
 
@@ -177,30 +176,30 @@ export function OsmiumHomeHub({
     return out;
   }, [activeNotes, folderPaths]);
 
-  const paraSummary = useMemo(() => {
+  const workspaceSpaces = useMemo(() => {
     const defs = [
       {
         key: 'projects' as const,
         label: 'Projects',
-        subtitle: 'Proyek aktif & deadline',
+        subtitle: 'Active goals & deadlines',
         icon: FolderKanban,
       },
       {
         key: 'areas' as const,
         label: 'Areas',
-        subtitle: 'Tanggung jawab rutin',
+        subtitle: 'Ongoing responsibilities',
         icon: Compass,
       },
       {
         key: 'resources' as const,
         label: 'Resources',
-        subtitle: 'Referensi, skill & topik',
+        subtitle: 'References, guides & skills',
         icon: BookOpen,
       },
       {
         key: 'archives' as const,
         label: 'Archives',
-        subtitle: 'Arsip selesai & pasif',
+        subtitle: 'Completed & inactive',
         icon: Archive,
       },
     ];
@@ -232,7 +231,7 @@ export function OsmiumHomeHub({
     });
   }, [activeFolders, activeNotes, folderPaths]);
 
-  const hasParaFolders = paraSummary.some((p) => p.folderId !== null);
+  const hasStarterFolders = workspaceSpaces.some((p) => p.folderId !== null);
 
   const graphStats = useMemo(() => {
     const noteNodes = graph.nodes.filter((n) => !n.is_ghost);
@@ -273,7 +272,7 @@ export function OsmiumHomeHub({
   return (
     <div className="flex-1 overflow-y-auto bg-[var(--surface-base)]">
       <div className="mx-auto w-full max-w-5xl space-y-7 px-4 py-6 sm:px-8 sm:py-8">
-        {/* 1. Header Sapaan + Tanggal WIB + Aksi Cepat */}
+        {/* 1. Header Greeting + WIB Date + Quick Actions */}
         <section className="rounded-2xl border border-[var(--border-subtle)] bg-gradient-to-br from-[var(--surface-sidebar)] via-[var(--surface-base)] to-[var(--surface-sidebar)] p-5 shadow-2xs sm:p-6">
           <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
             <div className="flex items-start gap-3.5">
@@ -294,7 +293,8 @@ export function OsmiumHomeHub({
                     {dateLabel} · WIB
                   </span>
                   <span className="font-mono text-[10.5px] text-[var(--text-muted)]">
-                    {graphStats.noteCount} catatan · {graphStats.edgeCount} link
+                    {graphStats.noteCount} {graphStats.noteCount === 1 ? 'note' : 'notes'} ·{' '}
+                    {graphStats.edgeCount} {graphStats.edgeCount === 1 ? 'link' : 'links'}
                   </span>
                 </div>
                 <h1 className="mt-1.5 font-display text-xl font-bold tracking-tight text-[var(--text-primary)] sm:text-2xl">
@@ -302,8 +302,8 @@ export function OsmiumHomeHub({
                   {userName ? `, ${userName}` : ''}
                 </h1>
                 <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
-                  Pusat kendali Osmium Second Brain — tangkap ide, lanjutkan catatan, dan kelola
-                  AI Skills/Prompts.
+                  Osmium Second Brain command hub — capture ideas, jump into recent notes, and
+                  manage AI skills &amp; prompts.
                 </p>
               </div>
             </div>
@@ -315,7 +315,7 @@ export function OsmiumHomeHub({
                 className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--accent)] px-3.5 py-2 text-xs font-semibold text-white shadow-xs transition-opacity hover:opacity-90"
               >
                 <FilePlus2 className="h-3.5 w-3.5" />
-                <span>Catatan Baru</span>
+                <span>New Note</span>
               </button>
               <button
                 type="button"
@@ -323,7 +323,7 @@ export function OsmiumHomeHub({
                 className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-elevated)] px-3 py-2 text-xs font-medium text-[var(--text-primary)] transition-colors hover:border-cyan-500/45 hover:bg-cyan-500/10"
               >
                 <CalendarDays className="h-3.5 w-3.5 text-cyan-500" />
-                <span>{todayDailyNote ? 'Daily Note Hari Ini' : 'Buat Daily Note'}</span>
+                <span>{todayDailyNote ? "Today's Daily Note" : 'Create Daily Note'}</span>
               </button>
               <button
                 type="button"
@@ -336,11 +336,11 @@ export function OsmiumHomeHub({
               <button
                 type="button"
                 onClick={onOpenCommandPalette}
-                title="Cari catatan & kode (⌘K)"
+                title="Search notes & code (⌘K)"
                 className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-elevated)] px-3 py-2 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
               >
                 <Search className="h-3.5 w-3.5" />
-                <span>Cari</span>
+                <span>Search</span>
                 <kbd className="hidden rounded border border-[var(--border-subtle)] bg-[var(--surface-sidebar)] px-1 font-mono text-[10px] sm:inline">
                   ⌘K
                 </kbd>
@@ -348,10 +348,10 @@ export function OsmiumHomeHub({
             </div>
           </div>
 
-          {/* 2. Quick Capture ke Daily Note Hari Ini (Inbox / Ide Cepat) */}
+          {/* 2. Quick Capture to Today's Daily Note (Inbox) */}
           <form onSubmit={(e) => void handleCaptureSubmit(e)} className="mt-5">
             <label htmlFor="osmium-quick-capture" className="sr-only">
-              Quick Capture ke Daily Note hari ini
+              Quick capture to today&apos;s Daily Note
             </label>
             <div className="flex flex-col gap-2 sm:flex-row">
               <div className="relative flex-1">
@@ -361,7 +361,7 @@ export function OsmiumHomeHub({
                   type="text"
                   value={captureInput}
                   onChange={(e) => setCaptureInput(e.target.value)}
-                  placeholder={`Tangkap ide/tugas cepat ke Daily Note ${todayWib} (Inbox)…`}
+                  placeholder={`Quick capture to today's Daily Note ${todayWib} (Inbox)…`}
                   disabled={capturing}
                   className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-base)] py-2.5 pr-3 pl-10 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none focus:border-[var(--accent)] sm:text-sm"
                 />
@@ -372,20 +372,20 @@ export function OsmiumHomeHub({
                 className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-xl bg-[var(--text-primary)] px-4 py-2.5 text-xs font-semibold text-[var(--surface-base)] transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
               >
                 <Send className="h-3.5 w-3.5" />
-                <span>{capturing ? 'Menyimpan…' : 'Catat ke Daily'}</span>
+                <span>{capturing ? 'Saving…' : 'Save to Daily'}</span>
               </button>
             </div>
             {lastCapturedText && (
               <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--text-secondary)]">
                 <span className="truncate">
-                  Tersimpan ke Inbox <span className="font-mono">{todayWib}</span>: “{lastCapturedText}”
+                  Saved to <span className="font-mono">{todayWib}</span> Inbox: “{lastCapturedText}”
                 </span>
                 <button
                   type="button"
                   onClick={onOpenDailyNote}
                   className="inline-flex items-center gap-1 font-medium text-[var(--accent)] hover:underline"
                 >
-                  <span>Buka Daily Note</span>
+                  <span>Open Daily Note</span>
                   <ArrowRight className="h-3 w-3" />
                 </button>
               </div>
@@ -393,12 +393,12 @@ export function OsmiumHomeHub({
           </form>
         </section>
 
-        {/* 3. Pinned & Terakhir Dibuka */}
+        {/* 3. Pinned & Recent Notes */}
         <section>
           <div className="mb-3 flex items-center justify-between">
             <h2 className="flex items-center gap-2 text-xs font-bold tracking-wider text-[var(--text-secondary)] uppercase">
               <Pin className="h-3.5 w-3.5 text-[var(--accent)]" />
-              <span>Pinned &amp; Terakhir Dibuka</span>
+              <span>Pinned &amp; Recent Notes</span>
             </h2>
             {activeNotes.length > 6 && (
               <button
@@ -406,15 +406,15 @@ export function OsmiumHomeHub({
                 onClick={onOpenCommandPalette}
                 className="text-xs font-medium text-[var(--accent)] hover:underline"
               >
-                Lihat semua ({activeNotes.length})
+                View all ({activeNotes.length})
               </button>
             )}
           </div>
 
           {pinnedAndRecentNotes.length === 0 ? (
             <div className="rounded-xl border border-dashed border-[var(--border-subtle)] bg-[var(--surface-sidebar)]/50 p-6 text-center text-xs text-[var(--text-secondary)]">
-              Belum ada catatan aktif. Klik <strong>Catatan Baru</strong> atau ketik di kolom Quick
-              Capture di atas untuk mulai.
+              No active notes yet. Click <strong>New Note</strong> or type in Quick Capture above
+              to get started.
             </div>
           ) : (
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
@@ -447,7 +447,7 @@ export function OsmiumHomeHub({
                         {excerpt ||
                           (note.tags.length > 0
                             ? note.tags.map((t) => `#${t}`).join(' ')
-                            : 'Buka catatan untuk melihat atau mengedit isi…')}
+                            : 'Open note to view or edit content…')}
                       </p>
                     </div>
 
@@ -470,7 +470,7 @@ export function OsmiumHomeHub({
           )}
         </section>
 
-        {/* 4. AI Library (#skill & #prompt) + 5. PARA & Graph */}
+        {/* 4. AI Library (#skill & #prompt) + 5. Workspace Folders & Graph */}
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
           {/* AI Library */}
           <section className="lg:col-span-7">
@@ -500,14 +500,14 @@ export function OsmiumHomeHub({
             {aiLibraryNotes.length === 0 ? (
               <div className="rounded-xl border border-dashed border-[var(--border-subtle)] bg-[var(--surface-sidebar)]/50 p-5 text-xs leading-relaxed text-[var(--text-secondary)]">
                 <p className="font-medium text-[var(--text-primary)]">
-                  Belum ada catatan <code className="font-mono">#skill</code> atau{' '}
-                  <code className="font-mono">#prompt</code>.
+                  No <code className="font-mono">#skill</code> or{' '}
+                  <code className="font-mono">#prompt</code> notes yet.
                 </p>
                 <p className="mt-1">
-                  Beri tag <code className="font-mono">#skill</code> /{' '}
-                  <code className="font-mono">#prompt</code> atau simpan di folder{' '}
-                  <strong>Skills / Prompts</strong> agar otomatis muncul di sini dan langsung
-                  terbaca AI via MCP <code className="font-mono">prompts/list</code>.
+                  Tag a note <code className="font-mono">#skill</code> /{' '}
+                  <code className="font-mono">#prompt</code> or store it in a{' '}
+                  <strong>Skills / Prompts</strong> folder to pin it here and expose it
+                  automatically via MCP <code className="font-mono">prompts/list</code>.
                 </p>
               </div>
             ) : (
@@ -535,7 +535,7 @@ export function OsmiumHomeHub({
                         </span>
                         {varCount > 0 && (
                           <span className="rounded bg-[var(--surface-elevated)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)] ring-1 ring-[var(--border-subtle)]">
-                            {varCount} var
+                            {varCount} {varCount === 1 ? 'var' : 'vars'}
                           </span>
                         )}
                       </div>
@@ -552,27 +552,30 @@ export function OsmiumHomeHub({
             )}
           </section>
 
-          {/* Ringkasan PARA & Knowledge Graph */}
+          {/* Workspace Folders & Second Brain Health */}
           <section className="space-y-4 lg:col-span-5">
             <div>
               <div className="mb-3 flex items-center justify-between gap-2">
-                <h2 className="flex items-center gap-2 text-xs font-bold tracking-wider text-[var(--text-secondary)] uppercase">
+                <h2
+                  title="Organizes notes by actionability: Projects (active), Areas (ongoing), Resources (references), and Archives (completed)."
+                  className="flex items-center gap-2 text-xs font-bold tracking-wider text-[var(--text-secondary)] uppercase"
+                >
                   <Network className="h-3.5 w-3.5 text-emerald-500" />
-                  <span>Ringkasan PARA</span>
+                  <span>Workspace Spaces</span>
                 </h2>
-                {!hasParaFolders && (
+                {!hasStarterFolders && (
                   <button
                     type="button"
                     onClick={onSetupParaFolders}
                     className="text-[11px] font-medium text-[var(--accent)] hover:underline"
                   >
-                    Buat Folder PARA
+                    Create Starter Folders
                   </button>
                 )}
               </div>
 
               <div className="grid grid-cols-2 gap-2.5">
-                {paraSummary.map((item) => {
+                {workspaceSpaces.map((item) => {
                   const Icon = item.icon;
                   return (
                     <button
@@ -612,14 +615,14 @@ export function OsmiumHomeHub({
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2 text-xs font-semibold text-[var(--text-primary)]">
                   <Brain className="h-4 w-4 text-[#8b5cf6]" />
-                  <span>Kesehatan Second Brain</span>
+                  <span>Second Brain Health</span>
                 </div>
                 <button
                   type="button"
                   onClick={onOpenNeuralMap}
                   className="text-[11px] font-medium text-[#7c3aed] hover:underline dark:text-[#a882ff]"
                 >
-                  Buka Graph →
+                  Open Graph →
                 </button>
               </div>
               <div className="mt-3 grid grid-cols-3 gap-2 text-center">
@@ -627,20 +630,20 @@ export function OsmiumHomeHub({
                   <div className="font-mono text-sm font-bold text-[var(--text-primary)]">
                     {graphStats.noteCount}
                   </div>
-                  <div className="text-[10px] text-[var(--text-muted)]">Catatan</div>
+                  <div className="text-[10px] text-[var(--text-muted)]">Notes</div>
                 </div>
                 <div className="rounded-lg bg-[var(--surface-base)] px-2 py-2">
                   <div className="font-mono text-sm font-bold text-[#7c3aed] dark:text-[#a882ff]">
                     {graphStats.edgeCount}
                   </div>
-                  <div className="text-[10px] text-[var(--text-muted)]">Wikilink</div>
+                  <div className="text-[10px] text-[var(--text-muted)]">Wikilinks</div>
                 </div>
                 <div className="rounded-lg bg-[var(--surface-base)] px-2 py-2">
                   <div className="flex items-center justify-center gap-1 font-mono text-sm font-bold text-amber-600 dark:text-amber-400">
                     <Unlink className="h-3 w-3" />
                     <span>{graphStats.orphanCount}</span>
                   </div>
-                  <div className="text-[10px] text-[var(--text-muted)]">Orphan</div>
+                  <div className="text-[10px] text-[var(--text-muted)]">Orphans</div>
                 </div>
               </div>
             </div>
