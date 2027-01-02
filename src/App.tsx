@@ -68,8 +68,17 @@ const LockWipeModal = lazy(() =>
 );
 
 const THEME_STORAGE_KEY = 'mynotes-theme-pref';
+const LAST_VIEW_STORAGE_KEY = 'osmium-last-view';
 const EMPTY_FOLDERS: LocalFolder[] = [];
 const EMPTY_NOTES: LocalNote[] = [];
+
+function readLastView(): string | null {
+  try {
+    return localStorage.getItem(LAST_VIEW_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
 
 export function App() {
   const rawFolders = useLiveQuery(() => db.folders.toArray());
@@ -100,9 +109,12 @@ export function App() {
   const lastGraphSyncAtRef = useRef<number | null>(null);
   const wasOfflineRef = useRef(syncState.status === 'offline');
   const [filter, setFilter] = useState<SidebarFilter>({ kind: 'all' });
-  const [activeNoteId, setActiveNoteId] = useState<string | null>(null);
+  const [activeNoteId, setActiveNoteId] = useState<string | null>(() => {
+    const saved = readLastView();
+    return saved && saved !== 'home' ? saved : null;
+  });
   const [optimisticNote, setOptimisticNote] = useState<LocalNote | null>(null);
-  const [homeOpen, setHomeOpen] = useState(false);
+  const [homeOpen, setHomeOpen] = useState<boolean>(() => readLastView() === 'home');
   const [contentLoadFailedId, setContentLoadFailedId] = useState<string | null>(null);
   const [rawMode, setRawMode] = useState(false);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
@@ -184,6 +196,19 @@ export function App() {
     (!hasActiveNotes && !syncState.hydrated && syncState.status !== 'session_expired') ||
     (!activeNote && hasActiveNotes);
 
+  // Remember whether the user was on Osmium Home or a specific note across refreshes
+  useEffect(() => {
+    try {
+      if (homeOpen) {
+        localStorage.setItem(LAST_VIEW_STORAGE_KEY, 'home');
+      } else if (activeNoteId) {
+        localStorage.setItem(LAST_VIEW_STORAGE_KEY, activeNoteId);
+      }
+    } catch {
+      // Ignore storage access errors
+    }
+  }, [homeOpen, activeNoteId]);
+
   // Clear optimistic fallback once Dexie useLiveQuery emits the persisted note
   useEffect(() => {
     if (optimisticNote && notes.some((n) => n.id === optimisticNote.id)) {
@@ -191,7 +216,7 @@ export function App() {
     }
   }, [notes, optimisticNote]);
 
-  // Auto-select most recent active note once hydrated (never override a newly created optimistic note)
+  // Auto-select most recent active note once hydrated (never override Home or a newly created optimistic note)
   useEffect(() => {
     if (
       activeNoteId &&
@@ -199,14 +224,14 @@ export function App() {
     ) {
       return;
     }
-    if (!isNotesQueryReady) return;
+    if (homeOpen || !isNotesQueryReady) return;
     const firstActive = notes
       .filter((n) => n.deleted_at === null)
       .sort((a, b) => (a.is_pinned === b.is_pinned ? b.updated_at - a.updated_at : a.is_pinned ? -1 : 1))[0];
     if (firstActive) {
       setActiveNoteId(firstActive.id);
     }
-  }, [notes, activeNoteId, isNotesQueryReady, optimisticNote?.id]);
+  }, [notes, activeNoteId, homeOpen, isNotesQueryReady, optimisticNote?.id]);
 
   const loadActiveNoteContent = useCallback(async (noteId: string) => {
     setContentLoadFailedId((prev) => (prev === noteId ? null : prev));
