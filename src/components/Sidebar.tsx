@@ -4,6 +4,8 @@ import {
   CalendarDays,
   ChevronDown,
   ChevronRight,
+  Copy,
+  Download,
   FilePlus2,
   FileText,
   Folder,
@@ -71,6 +73,8 @@ interface SidebarProps {
   onMoveNoteToFolder: (noteId: string, folderId: string | null) => void;
   onDeleteNote: (noteId: string, hard?: boolean) => void;
   onRestoreNote: (noteId: string) => void;
+  onDuplicateNote: (noteId: string) => void;
+  onExportNote: (note: LocalNote) => void;
   onTogglePin: (noteId: string) => void;
   onOpenCommandPalette: () => void;
   onOpenDailyNote: () => void;
@@ -100,6 +104,8 @@ export function Sidebar({
   onMoveNoteToFolder,
   onDeleteNote,
   onRestoreNote,
+  onDuplicateNote,
+  onExportNote,
   onTogglePin,
   onOpenCommandPalette,
   onOpenDailyNote,
@@ -117,6 +123,7 @@ export function Sidebar({
 
   // Inline rename state for notes and folders
   const [renamingNoteId, setRenamingNoteId] = useState<string | null>(null);
+  const [renamingNoteSource, setRenamingNoteSource] = useState<'tree' | 'list' | null>(null);
   const [renamingNoteValue, setRenamingNoteValue] = useState('');
   const cancelNoteRenameRef = useRef(false);
 
@@ -133,7 +140,9 @@ export function Sidebar({
   const [actionMenu, setActionMenu] = useState<{
     kind: 'folder' | 'note';
     id: string;
-    rect: DOMRect;
+    source?: 'tree' | 'list';
+    rect?: DOMRect;
+    point?: { x: number; y: number };
   } | null>(null);
   const actionMenuRef = useRef<HTMLDivElement>(null);
 
@@ -350,8 +359,20 @@ export function Sidebar({
     commitFolderCreate();
   };
 
-  const startRenameNote = (note: LocalNote) => {
+  const openContextMenu = (
+    e: React.MouseEvent,
+    kind: 'folder' | 'note',
+    id: string,
+    source?: 'tree' | 'list',
+  ) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setActionMenu({ kind, id, source, point: { x: e.clientX, y: e.clientY } });
+  };
+
+  const startRenameNote = (note: LocalNote, source: 'tree' | 'list' = 'list') => {
     cancelNoteRenameRef.current = false;
+    setRenamingNoteSource(source);
     setRenamingNoteId(note.id);
     setRenamingNoteValue(note.title || '');
   };
@@ -360,6 +381,7 @@ export function Sidebar({
     if (cancelNoteRenameRef.current) {
       cancelNoteRenameRef.current = false;
       setRenamingNoteId(null);
+      setRenamingNoteSource(null);
       return;
     }
     const trimmed = renamingNoteValue.trim();
@@ -367,6 +389,7 @@ export function Sidebar({
       onRenameNote(noteId, trimmed);
     }
     setRenamingNoteId(null);
+    setRenamingNoteSource(null);
   };
 
   const startRenameFolder = (folder: LocalFolder) => {
@@ -514,6 +537,10 @@ export function Sidebar({
               }
             }}
             onDrop={(e) => handleFolderDrop(e, folder.id)}
+            onContextMenu={(e) => {
+              if (isRenaming) return;
+              openContextMenu(e, 'folder', folder.id);
+            }}
             className={`group relative flex items-center gap-1 rounded-lg py-1.5 pr-2 text-xs transition-all ${
               isFolderBeingDragged
                 ? 'opacity-45 ring-1 ring-dashed ring-[var(--accent)]'
@@ -585,7 +612,7 @@ export function Sidebar({
                   e.stopPropagation();
                   startRenameFolder(folder);
                 }}
-                title={`${folder.name} (click to open, double-click to rename, drop notes here)`}
+                title={`${folder.name} (click to open, right-click for actions, drop notes here)`}
                 className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
               >
                 {isSelected || isDropHover || (isExpanded && hasExpandableChildren) ? (
@@ -612,8 +639,8 @@ export function Sidebar({
               <button
                 type="button"
                 data-action-menu-trigger="true"
-                title={`Aksi folder ${folder.name}`}
-                aria-label={`Aksi folder ${folder.name}`}
+                title={`Actions for folder ${folder.name}`}
+                aria-label={`Actions for folder ${folder.name}`}
                 aria-haspopup="menu"
                 aria-expanded={actionMenu?.kind === 'folder' && actionMenu.id === folder.id}
                 onClick={(e) => {
@@ -669,11 +696,21 @@ export function Sidebar({
               {directNotes.map((note) => {
                 const isNoteSelected = note.id === activeNoteId;
                 const isNoteDragged = draggingNoteId === note.id;
+                const isNoteRenamingHere =
+                  renamingNoteId === note.id && renamingNoteSource === 'tree';
+                const isNoteMenuOpen =
+                  actionMenu?.kind === 'note' &&
+                  actionMenu.id === note.id &&
+                  actionMenu.source === 'tree';
                 return (
                   <div
                     key={note.id}
-                    draggable
+                    draggable={!isNoteRenamingHere}
                     onDragStart={(e) => {
+                      if (isNoteRenamingHere) {
+                        e.preventDefault();
+                        return;
+                      }
                       e.stopPropagation();
                       e.dataTransfer.setData(NOTE_DRAG_MIME, note.id);
                       e.dataTransfer.setData('text/plain', note.title || 'Untitled');
@@ -681,8 +718,12 @@ export function Sidebar({
                       setDraggingNoteId(note.id);
                     }}
                     onDragEnd={clearDragState}
+                    onContextMenu={(e) => {
+                      if (isNoteRenamingHere) return;
+                      openContextMenu(e, 'note', note.id, 'tree');
+                    }}
                     style={{ paddingLeft: `${24 + depth * 14}px` }}
-                    className={`group relative flex items-center gap-1.5 rounded-lg py-1 pr-2 text-xs transition-colors ${
+                    className={`group relative flex items-center gap-1 rounded-lg py-1 pr-2 text-xs transition-colors ${
                       isNoteDragged
                         ? 'opacity-45 ring-1 ring-dashed ring-[var(--accent)]'
                         : isNoteSelected
@@ -690,27 +731,85 @@ export function Sidebar({
                           : 'text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]'
                     }`}
                   >
-                    <button
-                      type="button"
-                      onClick={() => onSelectNote(note.id)}
-                      onDoubleClick={(e) => {
-                        e.stopPropagation();
-                        onChangeFilter({ kind: 'folder', folderId: folder.id });
-                        startRenameNote(note);
-                      }}
-                      title={`${note.title || 'Untitled'} (click to open, drag to move)`}
-                      className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
-                    >
-                      <FileText
-                        className={`h-3 w-3 shrink-0 ${
-                          isNoteSelected ? 'text-[var(--accent)]' : 'text-[var(--text-muted)]'
-                        }`}
-                      />
-                      {note.is_pinned && (
-                        <Pin className="h-2.5 w-2.5 shrink-0 text-[var(--accent)]" />
-                      )}
-                      <span className="truncate">{note.title || 'Untitled'}</span>
-                    </button>
+                    {isNoteRenamingHere ? (
+                      <form
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          commitRenameNote(note.id);
+                        }}
+                        className="flex min-w-0 flex-1 items-center gap-1.5"
+                      >
+                        <FileText className="h-3 w-3 shrink-0 text-[var(--accent)]" />
+                        <input
+                          type="text"
+                          autoFocus
+                          aria-label="Rename note"
+                          value={renamingNoteValue}
+                          onFocus={(e) => e.currentTarget.select()}
+                          onChange={(e) => setRenamingNoteValue(e.target.value)}
+                          onBlur={() => commitRenameNote(note.id)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Escape') {
+                              e.preventDefault();
+                              cancelNoteRenameRef.current = true;
+                              setRenamingNoteId(null);
+                              setRenamingNoteSource(null);
+                            }
+                          }}
+                          placeholder="Note title…"
+                          className="min-w-0 flex-1 rounded border border-[var(--accent)] bg-[var(--surface-base)] px-1.5 py-0.5 text-xs text-[var(--text-primary)] outline-none"
+                        />
+                      </form>
+                    ) : (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => onSelectNote(note.id)}
+                          onDoubleClick={(e) => {
+                            e.stopPropagation();
+                            startRenameNote(note, 'tree');
+                          }}
+                          title={`${note.title || 'Untitled'} (click to open, right-click for actions, drag to move)`}
+                          className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+                        >
+                          <FileText
+                            className={`h-3 w-3 shrink-0 ${
+                              isNoteSelected ? 'text-[var(--accent)]' : 'text-[var(--text-muted)]'
+                            }`}
+                          />
+                          {note.is_pinned && (
+                            <Pin className="h-2.5 w-2.5 shrink-0 text-[var(--accent)]" />
+                          )}
+                          <span className="truncate">{note.title || 'Untitled'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          data-action-menu-trigger="true"
+                          title={`Actions for ${note.title || 'Untitled'}`}
+                          aria-label={`Actions for ${note.title || 'Untitled'}`}
+                          aria-haspopup="menu"
+                          aria-expanded={isNoteMenuOpen}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            const rect = e.currentTarget.getBoundingClientRect();
+                            setActionMenu((prev) =>
+                              prev?.kind === 'note' &&
+                              prev.id === note.id &&
+                              prev.source === 'tree'
+                                ? null
+                                : { kind: 'note', id: note.id, source: 'tree', rect },
+                            );
+                          }}
+                          className={`shrink-0 rounded p-0.5 transition-opacity ${
+                            isNoteMenuOpen
+                              ? 'bg-[var(--surface-base)] text-[var(--text-primary)] opacity-100'
+                              : 'text-[var(--text-muted)] opacity-0 hover:bg-[var(--surface-base)] hover:text-[var(--text-primary)] group-hover:opacity-100 focus:opacity-100'
+                          }`}
+                        >
+                          <MoreVertical className="h-3 w-3" />
+                        </button>
+                      </>
+                    )}
                   </div>
                 );
               })}
@@ -1179,7 +1278,7 @@ export function Sidebar({
                 {filteredNotes.map((note) => {
                   const isSelected = note.id === activeNoteId;
                   const isTrashed = note.deleted_at !== null;
-                  const isRenaming = renamingNoteId === note.id;
+                  const isRenaming = renamingNoteId === note.id && renamingNoteSource !== 'tree';
                   const isBeingDragged = draggingNoteId === note.id;
                   const noteFolderName =
                     note.folder_id &&
@@ -1202,6 +1301,10 @@ export function Sidebar({
                         setDraggingNoteId(note.id);
                       }}
                       onDragEnd={clearDragState}
+                      onContextMenu={(e) => {
+                        if (isRenaming) return;
+                        openContextMenu(e, 'note', note.id, 'list');
+                      }}
                       className={`group relative rounded-xl transition-all ${
                         isBeingDragged
                           ? 'opacity-45 ring-1 ring-dashed ring-[var(--accent)]'
@@ -1231,6 +1334,7 @@ export function Sidebar({
                                 e.preventDefault();
                                 cancelNoteRenameRef.current = true;
                                 setRenamingNoteId(null);
+                                setRenamingNoteSource(null);
                               }
                             }}
                             placeholder="Note title…"
@@ -1255,12 +1359,12 @@ export function Sidebar({
                             onDoubleClick={(e) => {
                               if (isTrashed) return;
                               e.stopPropagation();
-                              startRenameNote(note);
+                              startRenameNote(note, 'list');
                             }}
                             title={
                               isTrashed
                                 ? note.title || 'Untitled'
-                                : `${note.title || 'Untitled'} (double-click to rename, drag to move to folder)`
+                                : `${note.title || 'Untitled'} (right-click for actions, double-click to rename, drag to move)`
                             }
                             className={`min-w-0 flex-1 py-2 pr-1 text-left ${
                               isTrashed ? 'pl-3' : 'pl-1'
@@ -1290,21 +1394,29 @@ export function Sidebar({
                           <button
                             type="button"
                             data-action-menu-trigger="true"
-                            title={`Aksi catatan ${note.title || 'Untitled'}`}
-                            aria-label={`Aksi catatan ${note.title || 'Untitled'}`}
+                            title={`Actions for ${note.title || 'Untitled'}`}
+                            aria-label={`Actions for ${note.title || 'Untitled'}`}
                             aria-haspopup="menu"
-                            aria-expanded={actionMenu?.kind === 'note' && actionMenu.id === note.id}
+                            aria-expanded={
+                              actionMenu?.kind === 'note' &&
+                              actionMenu.id === note.id &&
+                              actionMenu.source !== 'tree'
+                            }
                             onClick={(e) => {
                               e.stopPropagation();
                               const rect = e.currentTarget.getBoundingClientRect();
                               setActionMenu((prev) =>
-                                prev?.kind === 'note' && prev.id === note.id
+                                prev?.kind === 'note' &&
+                                prev.id === note.id &&
+                                prev.source !== 'tree'
                                   ? null
-                                  : { kind: 'note', id: note.id, rect },
+                                  : { kind: 'note', id: note.id, source: 'list', rect },
                               );
                             }}
                             className={`mt-1.5 mr-1 shrink-0 rounded-md p-1 transition-colors ${
-                              actionMenu?.kind === 'note' && actionMenu.id === note.id
+                              actionMenu?.kind === 'note' &&
+                              actionMenu.id === note.id &&
+                              actionMenu.source !== 'tree'
                                 ? 'bg-[var(--surface-base)] text-[var(--text-primary)]'
                                 : 'text-[var(--text-muted)] hover:bg-[var(--surface-base)] hover:text-[var(--text-primary)]'
                             }`}
@@ -1405,20 +1517,36 @@ export function Sidebar({
         })()}
       </div>
 
-      {/* Floating Three-Dot Action Menu (fixed to avoid overflow clipping on scrollable lists) */}
+      {/* Floating Context / Three-Dot Action Menu (fixed to avoid overflow clipping on scrollable lists) */}
       {actionMenu && (() => {
-        const menuWidth = 188;
-        const estimatedHeight = actionMenu.kind === 'folder' ? 168 : 132;
-        const left = Math.max(
-          8,
-          Math.min(actionMenu.rect.right - menuWidth, window.innerWidth - menuWidth - 8),
-        );
-        const openUpward =
-          actionMenu.rect.bottom + estimatedHeight + 12 > window.innerHeight &&
-          actionMenu.rect.top > estimatedHeight + 12;
-        const posStyle: React.CSSProperties = openUpward
-          ? { left, bottom: window.innerHeight - actionMenu.rect.top + 4, width: menuWidth }
-          : { left, top: actionMenu.rect.bottom + 4, width: menuWidth };
+        const menuWidth = 192;
+        const estimatedHeight = actionMenu.kind === 'folder' ? 168 : 220;
+        const posStyle: React.CSSProperties = actionMenu.point
+          ? (() => {
+              const left = Math.max(
+                8,
+                Math.min(actionMenu.point.x, window.innerWidth - menuWidth - 8),
+              );
+              const openUpward =
+                actionMenu.point.y + estimatedHeight + 12 > window.innerHeight &&
+                actionMenu.point.y > estimatedHeight + 12;
+              return openUpward
+                ? { left, bottom: window.innerHeight - actionMenu.point.y + 4, width: menuWidth }
+                : { left, top: Math.max(8, actionMenu.point.y + 4), width: menuWidth };
+            })()
+          : (() => {
+              const rect = actionMenu.rect!;
+              const left = Math.max(
+                8,
+                Math.min(rect.right - menuWidth, window.innerWidth - menuWidth - 8),
+              );
+              const openUpward =
+                rect.bottom + estimatedHeight + 12 > window.innerHeight &&
+                rect.top > estimatedHeight + 12;
+              return openUpward
+                ? { left, bottom: window.innerHeight - rect.top + 4, width: menuWidth }
+                : { left, top: rect.bottom + 4, width: menuWidth };
+            })();
 
         if (actionMenu.kind === 'folder') {
           const folder = activeFolders.find((f) => f.id === actionMenu.id);
@@ -1427,7 +1555,7 @@ export function Sidebar({
             <div
               ref={actionMenuRef}
               role="menu"
-              aria-label={`Menu folder ${folder.name}`}
+              aria-label={`Folder menu for ${folder.name}`}
               style={posStyle}
               className="fixed z-50 overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-elevated)] p-1 shadow-xl"
             >
@@ -1442,7 +1570,7 @@ export function Sidebar({
                 className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-[var(--text-primary)] hover:bg-[var(--surface-hover)]"
               >
                 <FilePlus2 className="h-3.5 w-3.5 text-[var(--accent)]" />
-                <span>Catatan baru</span>
+                <span>New Note</span>
               </button>
               <button
                 type="button"
@@ -1454,7 +1582,7 @@ export function Sidebar({
                 className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-[var(--text-primary)] hover:bg-[var(--surface-hover)]"
               >
                 <Pencil className="h-3.5 w-3.5 text-[var(--text-muted)]" />
-                <span>Ganti nama</span>
+                <span>Rename</span>
               </button>
               <button
                 type="button"
@@ -1469,7 +1597,7 @@ export function Sidebar({
                 className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-[var(--text-primary)] hover:bg-[var(--surface-hover)]"
               >
                 <FolderPlus className="h-3.5 w-3.5 text-[var(--text-muted)]" />
-                <span>Subfolder baru</span>
+                <span>New Subfolder</span>
               </button>
               <div className="my-1 border-t border-[var(--border-subtle)]" />
               <button
@@ -1482,7 +1610,7 @@ export function Sidebar({
                 className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-red-500 hover:bg-red-500/10"
               >
                 <Trash2 className="h-3.5 w-3.5" />
-                <span>Hapus folder</span>
+                <span>Delete Folder</span>
               </button>
             </div>
           );
@@ -1491,11 +1619,12 @@ export function Sidebar({
         const note = notes.find((n) => n.id === actionMenu.id);
         if (!note) return null;
         const isTrashed = note.deleted_at !== null;
+        const renameSource = actionMenu.source ?? 'list';
         return (
           <div
             ref={actionMenuRef}
             role="menu"
-            aria-label={`Menu catatan ${note.title || 'Untitled'}`}
+            aria-label={`Note menu for ${note.title || 'Untitled'}`}
             style={posStyle}
             className="fixed z-50 overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-elevated)] p-1 shadow-xl"
           >
@@ -1511,7 +1640,7 @@ export function Sidebar({
                   className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-emerald-600 hover:bg-emerald-500/10 dark:text-emerald-400"
                 >
                   <RotateCcw className="h-3.5 w-3.5" />
-                  <span>Pulihkan</span>
+                  <span>Restore</span>
                 </button>
                 <button
                   type="button"
@@ -1523,7 +1652,7 @@ export function Sidebar({
                   className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-red-500 hover:bg-red-500/10"
                 >
                   <Trash2 className="h-3.5 w-3.5" />
-                  <span>Hapus permanen</span>
+                  <span>Delete Permanently</span>
                 </button>
               </>
             ) : (
@@ -1533,12 +1662,12 @@ export function Sidebar({
                   role="menuitem"
                   onClick={() => {
                     setActionMenu(null);
-                    startRenameNote(note);
+                    startRenameNote(note, renameSource);
                   }}
                   className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-[var(--text-primary)] hover:bg-[var(--surface-hover)]"
                 >
                   <Pencil className="h-3.5 w-3.5 text-[var(--text-muted)]" />
-                  <span>Ganti nama</span>
+                  <span>Rename</span>
                 </button>
                 <button
                   type="button"
@@ -1550,7 +1679,31 @@ export function Sidebar({
                   className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-[var(--text-primary)] hover:bg-[var(--surface-hover)]"
                 >
                   <Pin className="h-3.5 w-3.5 text-[var(--accent)]" />
-                  <span>{note.is_pinned ? 'Lepas pin' : 'Pin catatan'}</span>
+                  <span>{note.is_pinned ? 'Unpin' : 'Pin Note'}</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setActionMenu(null);
+                    onDuplicateNote(note.id);
+                  }}
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-[var(--text-primary)] hover:bg-[var(--surface-hover)]"
+                >
+                  <Copy className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                  <span>Duplicate</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setActionMenu(null);
+                    onExportNote(note);
+                  }}
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-[var(--text-primary)] hover:bg-[var(--surface-hover)]"
+                >
+                  <Download className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                  <span>Export .md</span>
                 </button>
                 <div className="my-1 border-t border-[var(--border-subtle)]" />
                 <button
@@ -1563,7 +1716,7 @@ export function Sidebar({
                   className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-red-500 hover:bg-red-500/10"
                 >
                   <Trash2 className="h-3.5 w-3.5" />
-                  <span>Pindah ke Trash</span>
+                  <span>Move to Trash</span>
                 </button>
               </>
             )}

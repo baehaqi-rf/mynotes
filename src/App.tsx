@@ -571,10 +571,55 @@ export function App() {
     }
   }, [showToast]);
 
+  const handleDuplicateNote = useCallback(
+    async (noteId: string) => {
+      const source =
+        (await syncEngine.ensureNoteContentLoaded(noteId)) ?? (await db.notes.get(noteId));
+      if (!source) {
+        showToast('Note not found');
+        return;
+      }
+      if (!source.is_content_loaded) {
+        showToast('Cannot duplicate uncached note while offline');
+        return;
+      }
+      const now = Date.now();
+      const id = crypto.randomUUID();
+      const baseTitle = (source.title || 'Untitled').trim();
+      const copyTitle = `${baseTitle.slice(0, 293)} (Copy)`;
+      const copy: LocalNote = {
+        id,
+        folder_id: source.folder_id,
+        title: copyTitle,
+        content_json: source.content_json,
+        content_md: source.content_md,
+        tags: [...source.tags],
+        is_pinned: false,
+        version: 1,
+        sync_seq: 0,
+        created_at: now,
+        updated_at: now,
+        deleted_at: null,
+        is_content_loaded: true,
+      };
+      await syncEngine.saveNoteLocal(copy, 'create');
+      openCreatedNote(copy);
+      showToast(`Duplicated "${baseTitle}"`);
+    },
+    [openCreatedNote, showToast],
+  );
+
   const handleExportSingleMarkdown = useCallback(
     async (note: LocalNote) => {
+      const target = note.is_content_loaded
+        ? note
+        : (await syncEngine.ensureNoteContentLoaded(note.id)) ?? note;
+      if (!target.is_content_loaded) {
+        showToast('Note content is not cached offline yet');
+        return;
+      }
       const { exportNoteAsMarkdown } = await import('@/utils/exportZip');
-      exportNoteAsMarkdown(note);
+      exportNoteAsMarkdown(target);
       showToast('Exported note as .md');
     },
     [showToast],
@@ -1280,6 +1325,8 @@ export function App() {
                 onMoveNoteToFolder={handleMoveNoteToFolder}
                 onDeleteNote={handleDeleteNote}
                 onRestoreNote={handleRestoreNote}
+                onDuplicateNote={(noteId) => void handleDuplicateNote(noteId)}
+                onExportNote={(note) => void handleExportSingleMarkdown(note)}
                 onTogglePin={handleTogglePin}
                 onOpenCommandPalette={() => setCommandPaletteOpen(true)}
                 onOpenDailyNote={() => void handleOpenDailyNote()}
