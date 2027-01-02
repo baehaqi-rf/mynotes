@@ -764,19 +764,31 @@ describe('MyNotes Streamable HTTP MCP Server (/mcp)', () => {
         protocolVersion: string;
         capabilities: { prompts?: { listChanged?: boolean } };
         serverInfo: { name: string };
+        instructions?: string;
       };
     };
     expect(initJson.result.protocolVersion).toBe('2025-03-26');
     expect(initJson.result.capabilities.prompts).toEqual({ listChanged: false });
     expect(initJson.result.serverInfo.name).toBe('mynotes-mcp');
+    expect(initJson.result.instructions).toContain('"skill"');
+    expect(initJson.result.instructions).toContain('"prompt"');
+    expect(initJson.result.instructions).toContain('YAML frontmatter');
 
     const notifRes = await rpc(app, env, { jsonrpc: '2.0', method: 'notifications/initialized' });
     expect(notifRes.status).toBe(202);
 
     const listRes = await rpc(app, env, { jsonrpc: '2.0', id: 2, method: 'tools/list' });
     expect(listRes.status).toBe(200);
-    const listJson = (await listRes.json()) as { result: { tools: Array<{ name: string }> } };
+    const listJson = (await listRes.json()) as {
+      result: { tools: Array<{ name: string; description?: string }> };
+    };
     const names = listJson.result.tools.map((t) => t.name);
+    const createNoteTool = listJson.result.tools.find((t) => t.name === 'create_note');
+    expect(createNoteTool?.description).toContain('"skill"');
+    expect(createNoteTool?.description).toContain('"prompt"');
+    expect(createNoteTool?.description).toContain('YAML frontmatter');
+    const updateNoteTool = listJson.result.tools.find((t) => t.name === 'update_note');
+    expect(updateNoteTool?.description).toContain('YAML frontmatter');
     expect(names).toContain('list_notes');
     expect(names).toContain('create_note');
     expect(names).toContain('update_note');

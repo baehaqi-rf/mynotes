@@ -227,7 +227,7 @@ export const MCP_TOOLS = [
         },
         tag: {
           type: 'string',
-          description: 'Filter notes having this tag (case-insensitive)',
+          description: 'Filter notes having this tag (case-insensitive, e.g. "skill" or "prompt")',
         },
         pinned_only: {
           type: 'boolean',
@@ -277,7 +277,7 @@ export const MCP_TOOLS = [
   {
     name: 'create_note',
     description:
-      'Create a new Markdown note in MyNotes. Automatically syncs to the web UI via monotonic sync_seq. Inline base64 images are forbidden.',
+      'Create a new Markdown note in Osmium. Automatically syncs to the web UI via monotonic sync_seq. Inline base64 images are forbidden. When saving reusable AI instructions/SKILL.md or prompt templates, tag them "skill" or "prompt" (and optionally place in a "Skills" or "Prompts" folder) and use optional YAML frontmatter (name, description, tags) plus {{var_name}} placeholders so they are exposed via MCP prompts/list & prompts/get.',
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
     inputSchema: {
       type: 'object',
@@ -286,7 +286,8 @@ export const MCP_TOOLS = [
         title: { type: 'string', description: 'Note title (max 300 chars)' },
         content_md: {
           type: 'string',
-          description: 'Markdown body of the note (headings, lists, checklists, tables, fenced code blocks)',
+          description:
+            'Markdown body of the note (headings, lists, checklists, tables, Mermaid fenced code blocks, [[Wikilinks]]). Optional leading YAML frontmatter (`---` with name, description, tags) is preserved verbatim as Osmium Properties. Use `{{var_name}}` placeholders in skill/prompt notes to expose MCP prompt arguments.',
         },
         folder_id: {
           type: ['string', 'null'],
@@ -294,12 +295,14 @@ export const MCP_TOOLS = [
         },
         folder_name: {
           type: 'string',
-          description: 'Optional existing folder name to place the note into if folder_id is not supplied',
+          description:
+            'Optional existing folder name to place the note into if folder_id is not supplied (e.g. "Skills", "Prompts", "1 - Projects", "2 - Areas", "3 - Resources").',
         },
         tags: {
           type: 'array',
           items: { type: 'string' },
-          description: 'Optional list of tags (without leading #)',
+          description:
+            'Optional list of tags (without leading #). Include "skill" for AI SKILL.md/instructions or "prompt" for reusable prompt templates so MCP prompts/list exposes them automatically.',
         },
         is_pinned: {
           type: 'boolean',
@@ -312,7 +315,7 @@ export const MCP_TOOLS = [
   {
     name: 'update_note',
     description:
-      'Update an existing note (title, Markdown content, folder, tags, or pinned state). Only fields provided are changed. Pass expected_version for optimistic locking.',
+      'Update an existing note (title, Markdown content, folder, tags, or pinned state). Only fields provided are changed. Pass expected_version for optimistic locking. Preserve any leading YAML frontmatter (Properties) when editing SKILL.md or prompt notes, and keep "skill"/"prompt" tags for notes exposed via MCP prompts.',
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
     inputSchema: {
       type: 'object',
@@ -322,7 +325,8 @@ export const MCP_TOOLS = [
         title: { type: 'string', description: 'New note title' },
         content_md: {
           type: 'string',
-          description: 'Replacement full Markdown body (resets rich JSON mirror so web UI renders updated Markdown)',
+          description:
+            'Replacement full Markdown body (resets rich JSON mirror so web UI renders updated Markdown). Preserve leading YAML frontmatter (`--- ... ---`) if the note has Properties; `{{var_name}}` placeholders in skill/prompt notes become MCP prompt arguments.',
         },
         folder_id: {
           type: ['string', 'null'],
@@ -331,7 +335,8 @@ export const MCP_TOOLS = [
         tags: {
           type: 'array',
           items: { type: 'string' },
-          description: 'Replacement tag list',
+          description:
+            'Replacement tag list (without leading #). Keep or add "skill" for AI SKILL.md notes or "prompt" for reusable prompt templates.',
         },
         is_pinned: { type: 'boolean', description: 'Pin or unpin the note' },
         expected_version: {
@@ -2011,7 +2016,7 @@ async function handleJsonRpcMessage(
               version: '1.0.0',
             },
             instructions:
-              'Osmium [76 Os] Second Brain MCP server (PARA + Obsidian-style [[Wikilinks]] + Knowledge Graph). Use list_folders, list_notes, search_notes, get_note, get_note_links, get_knowledge_graph, and find_orphan_notes to read and traverse connected notes. Use create_note, update_note, append_to_note, get_daily_note, append_daily_note, and get_recent_daily_notes to capture and organize knowledge. Actively connect related notes using [[Note Title]] or [[Note Title|Alias]] wikilinks (outside code blocks) so the Neural Knowledge Graph stays rich and accurate. All changes sync automatically to the web app with pre-edit revision snapshots for safe rollback.',
+              'Osmium [76 Os] Second Brain MCP server (PARA + Obsidian-style [[Wikilinks]] + Knowledge Graph + Properties + MCP Prompts). Use list_folders, list_notes, search_notes, get_note, get_note_links, get_knowledge_graph, and find_orphan_notes to read and traverse connected notes. Use create_note, update_note, append_to_note, get_daily_note, append_daily_note, and get_recent_daily_notes to capture and organize knowledge. Actively connect related notes using [[Note Title]] or [[Note Title|Alias]] wikilinks (outside code blocks) so the Neural Knowledge Graph stays rich and accurate. When saving reusable AI instructions/SKILL.md or prompt templates, tag them "skill" or "prompt" (without #) and place them in a "Skills" or "Prompts" folder when available; optional leading YAML frontmatter (`---` with name, description, tags) is preserved verbatim as Osmium Properties, and `{{var_name}}` placeholders are automatically exposed via MCP prompts/list and substituted in prompts/get. Preserve existing YAML frontmatter on edits. All changes sync automatically to the web app with pre-edit revision snapshots for safe rollback.',
           },
         };
       }
