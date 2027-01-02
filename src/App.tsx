@@ -64,10 +64,15 @@ const LockWipeModal = lazy(() =>
 );
 
 const THEME_STORAGE_KEY = 'mynotes-theme-pref';
+const EMPTY_FOLDERS: LocalFolder[] = [];
+const EMPTY_NOTES: LocalNote[] = [];
 
 export function App() {
-  const folders = useLiveQuery(() => db.folders.toArray(), [], [] as LocalFolder[]);
-  const notes = useLiveQuery(() => db.notes.toArray(), [], [] as LocalNote[]);
+  const rawFolders = useLiveQuery(() => db.folders.toArray());
+  const rawNotes = useLiveQuery(() => db.notes.toArray());
+  const isNotesQueryReady = rawNotes !== undefined;
+  const folders = rawFolders ?? EMPTY_FOLDERS;
+  const notes = rawNotes ?? EMPTY_NOTES;
 
   const [syncState, setSyncState] = useState<SyncStateSnapshot>(() => syncEngine.getSnapshot());
   const [sidebarOpen, setSidebarOpen] = useState(() =>
@@ -164,7 +169,12 @@ export function App() {
     };
   }, []);
 
+  const hasActiveNotes = useMemo(() => notes.some((n) => n.deleted_at === null), [notes]);
   const activeNote = notes.find((n) => n.id === activeNoteId) ?? null;
+  const isResolvingWorkspace =
+    !isNotesQueryReady ||
+    (!hasActiveNotes && !syncState.hydrated && syncState.status !== 'session_expired') ||
+    (!activeNote && hasActiveNotes);
 
   // Auto-select most recent active note once hydrated
   useEffect(() => {
@@ -1229,6 +1239,23 @@ export function App() {
                 onToast={showToast}
                 onMarkdownFileDrop={(file) => void handleImportMarkdownFiles([file])}
               />
+            </div>
+          ) : isResolvingWorkspace ? (
+            <div
+              role="status"
+              aria-label="Memuat catatan..."
+              className="mx-auto w-full max-w-3xl flex-1 px-6 py-10 sm:px-10"
+            >
+              <div className="mb-4 h-9 w-2/3 animate-pulse rounded-lg bg-[var(--surface-hover)] sm:h-10" />
+              <div className="mb-8 flex gap-2">
+                <div className="h-5 w-16 animate-pulse rounded-full bg-[var(--surface-hover)]" />
+                <div className="h-5 w-20 animate-pulse rounded-full bg-[var(--surface-hover)]" />
+              </div>
+              <div className="space-y-3">
+                <div className="h-4 w-3/4 animate-pulse rounded bg-[var(--surface-hover)]" />
+                <div className="h-4 w-1/2 animate-pulse rounded bg-[var(--surface-hover)]" />
+                <div className="h-4 w-5/6 animate-pulse rounded bg-[var(--surface-hover)]" />
+              </div>
             </div>
           ) : (
             <div
