@@ -7,6 +7,7 @@ import {
   FilePlus2,
   Folder as FolderIcon,
   History,
+  Home,
   PanelLeft,
   Pin,
   RefreshCw,
@@ -28,6 +29,8 @@ import {
   buildDailyNoteTemplate,
   DAILY_NOTES_FOLDER_NAME,
   formatWibDate,
+  formatWibTime,
+  insertIntoDailyNoteSection,
   linkFirstUnlinkedMentionOutsideCode,
   PARA_FOLDER_NAMES,
   resolveWikiLinkTarget,
@@ -36,6 +39,7 @@ import { db, type LocalFolder, type LocalNote } from '@/db/dexie';
 import { apiClient } from '@/sync/apiClient';
 import { syncEngine, type SyncStateSnapshot } from '@/sync/syncEngine';
 import { NoteEditor } from '@/editor/NoteEditor';
+import { OsmiumHomeHub } from '@/components/OsmiumHomeHub';
 import { Sidebar, type SidebarFilter, type ThemePreference } from '@/components/Sidebar';
 import {
   buildFolderSelectOptions,
@@ -97,6 +101,7 @@ export function App() {
   const wasOfflineRef = useRef(syncState.status === 'offline');
   const [filter, setFilter] = useState<SidebarFilter>({ kind: 'all' });
   const [activeNoteId, setActiveNoteId] = useState<string | null>(null);
+  const [homeOpen, setHomeOpen] = useState(false);
   const [contentLoadFailedId, setContentLoadFailedId] = useState<string | null>(null);
   const [rawMode, setRawMode] = useState(false);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
@@ -220,9 +225,17 @@ export function App() {
     void loadActiveNoteContent(activeNoteId);
   }, [activeNoteId, notes, syncState.status, contentLoadFailedId, loadActiveNoteContent]);
 
+  const handleOpenHome = useCallback(() => {
+    setHomeOpen(true);
+    if (typeof window !== 'undefined' && window.innerWidth < 768) {
+      setSidebarOpen(false);
+    }
+  }, []);
+
   // Flush pending edits cleanly before switching away from a note
   const handleSelectNote = useCallback(
     (noteId: string) => {
+      setHomeOpen(false);
       if (noteId !== activeNoteId) {
         void syncEngine.flushOutbox();
         syncEngine.pullIfStale();
@@ -240,6 +253,7 @@ export function App() {
   const handleChangeFilter = useCallback(
     (nextFilter: SidebarFilter) => {
       setFilter(nextFilter);
+      setHomeOpen(false);
       const sortNotes = (list: LocalNote[]) =>
         [...list].sort((a, b) =>
           a.is_pinned !== b.is_pinned ? (a.is_pinned ? -1 : 1) : b.updated_at - a.updated_at,
@@ -304,6 +318,7 @@ export function App() {
       if (filter.kind === 'trash') {
         setFilter({ kind: 'all' });
       }
+      setHomeOpen(false);
       setActiveNoteId(id);
       if (typeof window !== 'undefined' && window.innerWidth < 768) {
         setSidebarOpen(false);
@@ -353,6 +368,7 @@ export function App() {
       }
 
       if (lastImportedId) {
+        setHomeOpen(false);
         setActiveNoteId(lastImportedId);
         showToast(`Imported ${files.length} Markdown file(s)`);
       }
@@ -781,6 +797,7 @@ export function App() {
             is_content_loaded: true,
           });
           if (filter.kind === 'trash') setFilter({ kind: 'all' });
+          setHomeOpen(false);
           setActiveNoteId(res.note.id);
           showToast(
             res.created ? `Daily Note ${res.date} dibuat` : `Membuka Daily Note ${res.date}`,
@@ -833,6 +850,7 @@ export function App() {
       };
       await syncEngine.saveNoteLocal(dailyNote, 'create');
       if (filter.kind === 'trash') setFilter({ kind: 'all' });
+      setHomeOpen(false);
       setActiveNoteId(id);
       showToast(`Daily Note ${todayWib} dibuat (offline)`);
     } finally {
@@ -891,6 +909,188 @@ export function App() {
       paraScaffoldingRef.current = false;
     }
   }, [folders, refreshServerGraph, showToast, syncState.status]);
+
+  const handleQuickCapture = useCallback(
+    async (entry: string): Promise<boolean> => {
+      const cleanEntry = entry.trim();
+      if (!cleanEntry) return false;
+      const todayWib = formatWibDate();
+      const timeWib = formatWibTime();
+
+      const existingDailyFolder = folders.find(
+        (f) =>
+          f.deleted_at === null &&
+          f.name.trim().toLowerCase() === DAILY_NOTES_FOLDER_NAME.toLowerCase(),
+      );
+      let targetNote: LocalNote | null =
+        (existingDailyFolder
+          ? notes.find(
+              (n) =>
+                n.deleted_at === null &&
+                n.folder_id === existingDailyFolder.id &&
+                n.title.trim() === todayWib,
+            )
+          : undefined) ??
+        notes.find((n) => n.deleted_at === null && n.title.trim() === todayWib) ??
+        null;
+
+      if (targetNote && !targetNote.is_content_loaded) {
+        targetNote = (await syncEngine.ensureNoteContentLoaded(targetNote.id)) ?? null;
+      }
+
+      if (!targetNote && navigator.onLine && syncState.status !== 'session_expired') {
+        try {
+          const res = await apiClient.openOrCreateDailyNote(todayWib);
+          if (res.folder) {
+            await db.folders.put(res.folder);
+          }
+          targetNote = { ...res.note, is_content_loaded: true };
+          await db.notes.put(targetNote);
+        } catch (err) {
+          if (navigator.onLine && !(err instanceof TypeError)) {
+            showToast(err instanceof Error ? err.message : 'Gagal menyimpan ke Daily Note');
+            return false;
+          }
+        }
+      }
+
+      if (!targetNote) {
+        let dailyFolder = existingDailyFolder;
+        const now = Date.now();
+        if (!dailyFolder) {
+          dailyFolder = {
+            id: crypto.randomUUID(),
+            name: DAILY_NOTES_FOLDER_NAME,
+            parent_id: null,
+            sort_order: 4,
+            sync_seq: 0,
+            created_at: now,
+            updated_at: now,
+            deleted_at: null,
+          };
+          await syncEngine.saveFolderLocal(dailyFolder, 'create');
+        }
+        const newDailyId = crypto.randomUUID();
+        const createdMd = insertIntoDailyNoteSection(
+          buildDailyNoteTemplate(todayWib),
+          cleanEntry,
+          'Inbox / Ide Cepat',
+          timeWib,
+        );
+        await syncEngine.saveNoteLocal(
+          {
+            id: newDailyId,
+            folder_id: dailyFolder.id,
+            title: todayWib,
+            content_json: '{}',
+            content_md: createdMd,
+            tags: ['daily-note'],
+            is_pinned: false,
+            version: 1,
+            sync_seq: 0,
+            created_at: now,
+            updated_at: now,
+            deleted_at: null,
+            is_content_loaded: true,
+          },
+          'create',
+        );
+        showToast(`Ditambahkan ke Daily Note ${todayWib}`);
+        void syncEngine.flushOutbox();
+        void refreshServerGraph();
+        return true;
+      }
+
+      const nextMd = insertIntoDailyNoteSection(
+        targetNote.content_md || buildDailyNoteTemplate(todayWib),
+        cleanEntry,
+        'Inbox / Ide Cepat',
+        timeWib,
+      );
+      await syncEngine.patchNoteLocal(targetNote.id, {
+        content_md: nextMd,
+        content_json: '{}',
+      });
+      showToast(`Ditambahkan ke Daily Note ${todayWib}`);
+      void syncEngine.flushOutbox();
+      void refreshServerGraph();
+      return true;
+    },
+    [folders, notes, refreshServerGraph, showToast, syncState.status],
+  );
+
+  const handleCreateTemplateNote = useCallback(
+    async (kind: 'skill' | 'prompt') => {
+      const now = Date.now();
+      const id = crypto.randomUUID();
+      const matchingFolder = folders.find(
+        (f) =>
+          f.deleted_at === null &&
+          (kind === 'skill' ? /\bskills?\b/i.test(f.name) : /\bprompts?\b/i.test(f.name)),
+      );
+      const isSkill = kind === 'skill';
+      const title = isSkill ? 'New AI Skill' : 'New Prompt Template';
+      const contentMd = isSkill
+        ? [
+            '---',
+            'name: new-ai-skill',
+            'description: Panduan ringkas agar AI dapat menjalankan workflow ini.',
+            'tags: [skill]',
+            '---',
+            '',
+            '# Tujuan',
+            'Jelaskan peran, aturan, dan output yang diharapkan untuk {{topik}}.',
+            '',
+            '## Langkah Kerja',
+            '1. Analisis konteks catatan terkait via `[[Wikilinks]]`.',
+            '2. Susun hasil akhir secara ringkas dan terstruktur.',
+          ].join('\n')
+        : [
+            '---',
+            'name: new-prompt',
+            'description: Template prompt siap pakai via MCP prompts/get.',
+            'tags: [prompt]',
+            '---',
+            '',
+            'Bantu saya mengerjakan {{tugas}} dengan konteks {{konteks}} secara ringkas dan jelas.',
+          ].join('\n');
+
+      await syncEngine.saveNoteLocal(
+        {
+          id,
+          folder_id: matchingFolder?.id ?? null,
+          title,
+          content_json: '{}',
+          content_md: contentMd,
+          tags: [kind],
+          is_pinned: false,
+          version: 1,
+          sync_seq: 0,
+          created_at: now,
+          updated_at: now,
+          deleted_at: null,
+          is_content_loaded: true,
+        },
+        'create',
+      );
+      setFilter({ kind: 'all' });
+      setHomeOpen(false);
+      setActiveNoteId(id);
+      if (typeof window !== 'undefined' && window.innerWidth < 768) {
+        setSidebarOpen(false);
+      }
+      showToast(isSkill ? 'Template AI Skill dibuat' : 'Template Prompt dibuat');
+    },
+    [folders, showToast],
+  );
+
+  const handleOpenFolderFilter = useCallback(
+    (folderId: string) => {
+      handleChangeFilter({ kind: 'folder', folderId });
+      setSidebarOpen(true);
+    },
+    [handleChangeFilter],
+  );
 
   // Global keyboard shortcuts: Ctrl+K, Ctrl+\, Alt+N, Alt+D (Daily Note), Ctrl+Shift+G (Graph View)
   useEffect(() => {
@@ -1049,12 +1249,14 @@ export function App() {
               <Sidebar
                 folders={folders}
                 notes={notes}
-                activeNoteId={activeNoteId}
+                activeNoteId={homeOpen ? null : activeNoteId}
+                homeOpen={homeOpen}
                 filter={filter}
                 syncState={syncState}
                 theme={theme}
                 onChangeFilter={handleChangeFilter}
                 onSelectNote={handleSelectNote}
+                onOpenHome={handleOpenHome}
                 onCreateNote={handleCreateNote}
                 onCreateFolder={handleCreateFolder}
                 onRenameFolder={handleRenameFolder}
@@ -1091,33 +1293,64 @@ export function App() {
                 <PanelLeft className="h-4 w-4" />
               </button>
 
-              {activeNote && (
-                <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden text-xs text-[var(--text-secondary)]">
-                  <FolderIcon className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
-                  <select
-                    aria-label="Note folder"
-                    value={activeNote.folder_id ?? ''}
-                    onChange={(e) =>
-                      void handleMoveNoteToFolder(
-                        activeNote.id,
-                        e.target.value ? e.target.value : null,
-                      )
-                    }
-                    className="w-full min-w-0 max-w-56 truncate rounded-md bg-transparent py-1 pr-1 text-xs font-medium text-[var(--text-secondary)] outline-none hover:bg-[var(--surface-hover)]"
-                  >
-                    <option value="">No Folder</option>
-                    {folderSelectOptions.map((opt) => (
-                      <option key={opt.id} value={opt.id}>
-                        {opt.label}
-                      </option>
-                    ))}
-                  </select>
+              <button
+                type="button"
+                onClick={() => {
+                  if (homeOpen && activeNote) {
+                    setHomeOpen(false);
+                  } else {
+                    handleOpenHome();
+                  }
+                }}
+                title={
+                  homeOpen && activeNote
+                    ? 'Kembali ke catatan aktif'
+                    : 'Halaman Utama Osmium'
+                }
+                aria-label="Halaman Utama Osmium"
+                aria-pressed={homeOpen}
+                className={`shrink-0 rounded-lg p-1.5 transition-colors ${
+                  homeOpen
+                    ? 'bg-[var(--accent)]/14 text-[var(--accent)]'
+                    : 'text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                <Home className="h-4 w-4" />
+              </button>
+
+              {homeOpen ? (
+                <div className="flex min-w-0 items-center gap-1.5 truncate text-xs font-semibold text-[var(--text-primary)]">
+                  <span>Osmium Home</span>
                 </div>
+              ) : (
+                activeNote && (
+                  <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden text-xs text-[var(--text-secondary)]">
+                    <FolderIcon className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+                    <select
+                      aria-label="Note folder"
+                      value={activeNote.folder_id ?? ''}
+                      onChange={(e) =>
+                        void handleMoveNoteToFolder(
+                          activeNote.id,
+                          e.target.value ? e.target.value : null,
+                        )
+                      }
+                      className="w-full min-w-0 max-w-56 truncate rounded-md bg-transparent py-1 pr-1 text-xs font-medium text-[var(--text-secondary)] outline-none hover:bg-[var(--surface-hover)]"
+                    >
+                      <option value="">No Folder</option>
+                      {folderSelectOptions.map((opt) => (
+                        <option key={opt.id} value={opt.id}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )
               )}
             </div>
 
             <div className="flex shrink-0 items-center gap-0.5 sm:gap-1">
-              {activeNote && (
+              {!homeOpen && activeNote && (
                 <>
                   <button
                     type="button"
@@ -1192,7 +1425,7 @@ export function App() {
             </div>
           </header>
 
-          {activeNote && activeNote.deleted_at !== null && (
+          {!homeOpen && activeNote && activeNote.deleted_at !== null && (
             <div
               role="status"
               className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-500/30 bg-amber-500/12 px-4 py-2 text-xs text-amber-800 dark:text-amber-200"
@@ -1222,7 +1455,24 @@ export function App() {
             </div>
           )}
 
-          {activeNote ? (
+          {homeOpen ? (
+            <OsmiumHomeHub
+              folders={folders}
+              notes={notes}
+              folderPaths={folderPaths}
+              graph={hybridGraph}
+              userEmail={syncState.userEmail}
+              onSelectNote={handleSelectNote}
+              onCreateNote={(folderId) => void handleCreateNote(folderId)}
+              onCreateTemplateNote={(kind) => void handleCreateTemplateNote(kind)}
+              onOpenDailyNote={() => void handleOpenDailyNote()}
+              onQuickCapture={handleQuickCapture}
+              onOpenCommandPalette={() => setCommandPaletteOpen(true)}
+              onOpenNeuralMap={() => setNeuralMapOpen(true)}
+              onOpenFolderFilter={handleOpenFolderFilter}
+              onSetupParaFolders={() => void handleSetupParaFolders()}
+            />
+          ) : activeNote ? (
             <div className="min-h-0 flex-1">
               <NoteEditor
                 note={activeNote}

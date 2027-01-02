@@ -55,11 +55,13 @@ interface SidebarProps {
   folders: LocalFolder[];
   notes: LocalNote[];
   activeNoteId: string | null;
+  homeOpen: boolean;
   filter: SidebarFilter;
   syncState: SyncStateSnapshot;
   theme: ThemePreference;
   onChangeFilter: (filter: SidebarFilter) => void;
   onSelectNote: (noteId: string) => void;
+  onOpenHome: () => void;
   onCreateNote: (folderId?: string | null) => void;
   onCreateFolder: (name: string, parentId: string | null) => void;
   onRenameFolder: (folderId: string, name: string) => void;
@@ -82,11 +84,13 @@ export function Sidebar({
   folders,
   notes,
   activeNoteId,
+  homeOpen,
   filter,
   syncState,
   theme,
   onChangeFilter,
   onSelectNote,
+  onOpenHome,
   onCreateNote,
   onCreateFolder,
   onRenameFolder,
@@ -776,8 +780,19 @@ export function Sidebar({
       )}
 
       {/* Brand + New Note */}
-      <div className="flex items-center justify-between gap-2 px-3.5 pt-3.5 pb-2">
-        <div className="flex items-center gap-2.5">
+      <div className="flex items-center justify-between gap-2 px-3 pt-3.5 pb-2">
+        <button
+          type="button"
+          onClick={onOpenHome}
+          title="Buka Halaman Utama Osmium"
+          aria-label="Buka Halaman Utama Osmium"
+          aria-current={homeOpen ? 'page' : undefined}
+          className={`flex min-w-0 items-center gap-2.5 rounded-xl px-1.5 py-1 text-left transition-colors ${
+            homeOpen
+              ? 'bg-[var(--surface-elevated)] ring-1 ring-[var(--accent)]/40'
+              : 'hover:bg-[var(--surface-hover)]'
+          }`}
+        >
           <span
             aria-hidden="true"
             className="relative flex h-8 w-8 shrink-0 flex-col items-center justify-center rounded-lg border border-sky-300/35 bg-gradient-to-br from-slate-700 via-slate-800 to-slate-950 text-slate-50 shadow-2xs"
@@ -789,13 +804,15 @@ export function Sidebar({
               Os
             </span>
           </span>
-          <div className="leading-tight">
+          <div className="min-w-0 leading-tight">
             <div className="font-display text-sm font-bold tracking-tight text-[var(--text-primary)]">
               Osmium
             </div>
-            <div className="text-[10px] text-[var(--text-muted)]">76 Os · Second Brain</div>
+            <div className="truncate text-[10px] text-[var(--text-muted)]">
+              76 Os · Second Brain
+            </div>
           </div>
-        </div>
+        </button>
 
         <button
           type="button"
